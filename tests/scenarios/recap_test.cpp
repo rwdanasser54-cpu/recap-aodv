@@ -2752,6 +2752,23 @@ public:
             }
         }
 
+        // Liveness, without racing the traffic generator: A sends a burst of 50
+        // packets and then idles for repeat_interval_ms, so a restart that lands in
+        // that gap leaves no A send at the instant we look, even though the route
+        // never went away. Wait for the first A DATA send at or after the rejoin,
+        // then read the same rows this check has always read.
+        wait_until(
+            [rejoin_ts](const std::vector<Row>& rows_) {
+                for (const Row& row : rows_) {
+                    if (ts_of(row) < rejoin_ts) continue;
+                    if (!is_data_send(row)) continue;
+                    if (node_of(row) != "A") continue;
+                    return true;
+                }
+                return false;
+            },
+            RECOVERY_TIMEOUT_S, std::string("A يبعت DATA بعد رجوع B"));
+
         snapshot = rows();
         std::set<std::string> hops;
         for (const Row& row : snapshot) {
