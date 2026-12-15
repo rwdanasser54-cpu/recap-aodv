@@ -13,6 +13,13 @@ What is in it
   alternate path when a neighbour disappears.
 - Mennah's crypto module (include/recap/crypto.hpp, src/crypto.cpp), rebuilt and wired
   into the node, so it is the only HMAC implementation in the project.
+- Aya's route table and DATA forwarding (include/recap/route_table.hpp,
+  src/route_table.cpp, src/data_forward.cpp), wired into the node.
+- Doha's GBRC transaction and RERR outbox (include/recap/gbrc.hpp, src/gbrc.cpp,
+  include/recap/rerr.hpp, src/rerr.cpp): persist before the ACK, invalidate the routes
+  through a restarted neighbour, one RERR per destination to every neighbour, retried at
+  500/1000/2000 ms until RERR_ACK, RETRY_PENDING after the third attempt.
+- The live visualiser under ui/.
 - All five scenarios of section 12 pass, and the project reproduces the section 5
   worked example exactly.
 
@@ -39,8 +46,9 @@ A good run ends with:
 
     الخلاصة: 5 من 5 نجحوا
 
-and each line starts with PASS. "lost 47" in s2, s3 and s4 is correct: those are the
-packets A kept sending while B was dead, and section 12 asks for them to be counted.
+and each line starts with PASS. "lost 46" or "lost 47" in s2, s3 and s4 is correct:
+those are the packets A kept sending while B was dead, and section 12 asks for them to be
+counted.
 
 Running the nodes by hand
 -------------------------
@@ -76,6 +84,7 @@ Three choices that were open in the contract, and where each one lives
    characters, because the message table in section 6 gives REJOIN_ACK only two fields.
    One place: NodeRuntime::transaction_id_for in src/node.cpp.
 
-What is still missing (none of it blocks a scenario): RERR, RERR_ACK, precursors and the
-GBRC broadcast (Ziad's part), the 64-entry replay window, and a MSG_DROP reason for DATA
-with no route.
+What is still missing (none of it blocks a scenario): the precursor list, so a RERR goes
+to every READY neighbour instead of only the neighbours that were using the route; the
+64-entry replay window (the constant is in include/recap/types.hpp, nothing uses it yet);
+and a MSG_DROP reason for DATA that finds no route.
