@@ -50,6 +50,12 @@ and each line starts with PASS. "lost 46" or "lost 47" in s2, s3 and s4 is corre
 those are the packets A kept sending while B was dead, and section 12 asks for them to be
 counted.
 
+A note on the recovery time in s2 and s4: when A's live route to E ran through B, the
+restart reports around 900 ms instead of a few milliseconds. The route through the
+restarted neighbour is really invalidated when its new epoch is committed (section 10),
+so A has to rediscover it, and when A's route was already via C the recovery stays
+around 5 ms.
+
 Running the nodes by hand
 -------------------------
     ./scripts/run_all.sh
