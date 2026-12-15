@@ -24,6 +24,11 @@ What is in it
 - All five scenarios of section 12 pass, and the project reproduces the section 5
   worked example exactly.
 
+One command instead of the steps below
+-------------------------------------
+    ./scripts/setup.sh
+It installs the packages, makes the key, builds, runs the five scenarios, and prints what to open and run next.
+
 Build (three commands)
 ----------------------
     sudo apt update && sudo apt install -y build-essential cmake libssl-dev openssl
