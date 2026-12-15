@@ -34,7 +34,7 @@
 
 1. عقدة تدّعي epoch أعلى من غير proof صحيح (أو بـ proof غلط).
 2. المتوقع: `EPOCH_NACK`، ومفيش تغيير في `accepted_epoch` عند الجار.
-3. الأحداث: `MSG_RECV` بـ `msg=EPOCH_NACK` و`result=FAIL` (reason من القسم 6: `STALE_EPOCH` أو `REPLAY`)، وصفر `REJOIN_ACK` للعقدة دي، و`state/peer_epoch.json` زي ما كان قبل السيناريو.
+3. الأحداث: `MSG_RECV` بـ `msg=EPOCH_NACK` و`result=FAIL` (reason من القسم 6: `STALE_EPOCH` أو `REPLAY`)، وصفر `REJOIN_ACK` للعقدة دي، وملف `state/peer_epoch_<node>.json` بتاع الجار زي ما كان قبل السيناريو.
 
 ## إزاي تشغلهم
 

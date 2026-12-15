@@ -1,9 +1,10 @@
 RECAP-AODV: ready tree
 ======================
 
-This is Abdullah's pull request #2 (commit a6771c6) with the fixes needed to build,
-run and pass the five scenarios of contract section 12. It is a branch on top of his
-commit, not a merge into main: main and the other pull requests are untouched.
+This is main: the complete tree that builds, runs and passes the five scenarios of
+contract section 12. Every teammate's work is merged into it (the list is under "What is
+in it" below), so a plain clone of main is all anyone needs. Nothing here sits on a side
+branch any more.
 
 What is in it
 - The build fix for the config parser in src/node.cpp.
@@ -91,6 +92,10 @@ Three choices that were open in the contract, and where each one lives
    One place: NodeRuntime::transaction_id_for in src/node.cpp.
 
 What is still missing (none of it blocks a scenario): the precursor list, so a RERR goes
-to every READY neighbour instead of only the neighbours that were using the route; the
-64-entry replay window (the constant is in include/recap/types.hpp, nothing uses it yet);
-and a MSG_DROP reason for DATA that finds no route.
+to every READY neighbour instead of only the neighbours that were using the route; and a
+MSG_DROP reason for DATA that finds no route.
+
+The 64-entry replay window of contract section 7, zeroed when a new epoch is adopted
+(section 8), is implemented: a DATA frame whose link_sequence was already seen inside the
+window is logged as MSG_DROP with reason EPOCH_MISMATCH, because the contract names no
+separate MSG_DROP reason for a duplicate. docs/DECISIONS.md records that choice.
