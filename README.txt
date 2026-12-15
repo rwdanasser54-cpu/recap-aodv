@@ -49,15 +49,16 @@ Running the nodes by hand
 It starts A, B, C, D and E, and Ctrl+C stops them all. Each node writes logs/<node>.log.
 Node A also sends the 50 test DATA packets from config/node_A.json.
 
-The visualiser (delivered separately, visualiser.py and index.html)
--------------------------------------------------------------------
-Put visualiser.py and index.html at the top of this folder, then:
+The live visualiser (ui/)
+-------------------------
+From the project root, then open http://127.0.0.1:8765 in a browser:
 
-    python3 visualiser.py
+    python3 ui/visualiser.py
 
-and open http://127.0.0.1:8765 in a browser. It reads config/node_*.json for the
-topology and tails logs/*.log, so start it before or after ./scripts/run_all.sh.
-It is a plain Python 3 server with no extra packages.
+It reads config/node_*.json for the topology and tails logs/*.log, so it can
+start before or after ./scripts/run_all.sh. It needs the patched node code in
+this tree: the delivered counter comes from extra.delivered and extra.final_dest
+on the DATA lines. ui/README.md has the details, including the demo scenarios.
 
 Other test binaries
 -------------------
