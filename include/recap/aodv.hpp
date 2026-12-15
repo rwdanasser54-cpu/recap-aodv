@@ -1,6 +1,8 @@
 #ifndef RECAP_AODV_HPP
 #define RECAP_AODV_HPP
 
+#include "recap/route_table.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -85,6 +87,16 @@ public:
     std::optional<Route> find_route(const std::string& destination);
     // Prunes expired entries before returning the live deduplication count.
     std::size_t seen_rreq_count();
+    // Contract section 10: every route through this neighbour dies and each
+    // destination sequence number is raised by DEST_SEQ_STEP. Returns the
+    // destinations that were invalidated.
+    std::vector<std::string> invalidate_routes_via(const std::string& next_hop);
+    // The sequence number a destination has to be asked for at least.
+    std::optional<std::uint64_t> route_seq_hint(const std::string& destination) const;
+    // A RERR from `next_hop` says that destination is unreachable through it: only
+    // the routes that actually run through `next_hop` die, and the destination
+    // sequence number is raised so the next discovery asks for a fresher one.
+    bool drop_route_via(const std::string& next_hop, const std::string& destination);
 
 private:
     struct ReverseRoute {
@@ -94,26 +106,24 @@ private:
         Clock::time_point last_used;
     };
 
-    struct TimedRoute {
-        Route route;
-        Clock::time_point last_used;
-    };
-
     static std::string duplicate_key(const Rreq& request);
     bool is_ready_neighbor(const std::string& id) const;
     void fanout_rreq(const Rreq& request, const std::string& except_neighbor,
                      std::uint64_t own_epoch);
     void prune_seen_rreq(Clock::time_point now);
     ReverseRoute* find_reverse_route(const std::string& originator, Clock::time_point now);
-    TimedRoute* find_live_route(const std::string& destination, Clock::time_point now);
     bool install_route(Route route, Clock::time_point now);
+    // A next hop is usable while it is this node itself or a READY neighbour.
+    RouteTable::NextHopUsable next_hop_usable() const;
+
 
     std::string self_id_;
     Now now_;
     std::unordered_map<std::string, bool> neighbors_;
     std::unordered_map<std::string, Clock::time_point> seen_rreq_;
     std::unordered_map<std::string, ReverseRoute> reverse_routes_;
-    std::unordered_map<std::string, TimedRoute> routes_;
+    // Forward routes (contract section 6 route maintenance, Aya's module).
+    RouteTable routes_;
     SendRreq send_rreq_;
     SendRrep send_rrep_;
 };

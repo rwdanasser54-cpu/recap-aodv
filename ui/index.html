@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RECAP-AODV - live network view</title>
+<style>
+  /* Dark, high-contrast styling sized for a projector. */
+  :root {
+    --bg: #05080c;
+    --panel: #0b1118;
+    --line: #1b2836;
+    --text: #eef4fa;
+    --muted: #8797a8;
+    --blue: #4da3ff;
+    --amber: #ffc857;
+    --green: #3ddc84;
+    --red: #ff5a5f;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: radial-gradient(circle at 40% 0%, #0a1119 0%, var(--bg) 60%);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  #app {
+    display: flex; flex-direction: column; height: 100vh;
+    padding: 20px 24px 16px; gap: 12px;
+  }
+
+  /* ---------- header ---------- */
+  header { display: flex; align-items: center; gap: 22px; }
+  .brand h1 {
+    margin: 0; font-size: 30px; font-weight: 800; letter-spacing: 0.14em;
+  }
+  .brand p {
+    margin: 3px 0 0; font-size: 15px; color: var(--muted); letter-spacing: 0.02em;
+  }
+  .legend { display: flex; gap: 18px; align-items: center; font-size: 14px; color: var(--muted); }
+  .legend span { display: flex; align-items: center; gap: 8px; }
+  .legend i { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+  .spacer { flex: 1; }
+  .pill {
+    font-size: 14px; font-weight: 600; padding: 7px 16px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); letter-spacing: 0.04em;
+  }
+  .pill.live { color: var(--green); border-color: rgba(61,220,132,0.5); }
+  .pill.dead { color: var(--red); border-color: rgba(255,90,95,0.5); }
+
+  /* ---------- main ---------- */
+  main { flex: 1; display: flex; gap: 16px; min-height: 0; }
+  #canvas-wrap {
+    flex: 1; position: relative; border: 1px solid var(--line); border-radius: 16px;
+    overflow: hidden;
+    background: radial-gradient(circle at 45% 45%, #0b131c 0%, #060a0f 78%);
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  aside {
+    width: 392px; display: flex; flex-direction: column; gap: 14px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+    padding: 16px 18px 12px;
+  }
+  h2 {
+    font-size: 12px; letter-spacing: 0.18em; text-transform: uppercase;
+    color: var(--muted); margin: 0 0 10px; font-weight: 700;
+  }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat {
+    background: #0e161f; border: 1px solid #16222e; border-radius: 12px; padding: 10px 12px;
+  }
+  .stat .k { font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+  .stat .v {
+    font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums;
+    line-height: 1.15; margin-top: 2px;
+  }
+  .stat .u { font-size: 13px; color: var(--muted); font-weight: 500; }
+  .stat.good .v { color: var(--green); }
+  .stat.bad .v { color: var(--red); }
+  .stat.amber .v { color: var(--amber); }
+  .recovery {
+    font-size: 14px; color: var(--muted); margin-top: 2px;
+  }
+  .recovery b { color: var(--text); font-size: 16px; }
+
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 4px; font-size: 15px; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; }
+  th:first-child, td:first-child { text-align: left; font-weight: 700; font-size: 16px; }
+  tbody tr { border-top: 1px solid #131d27; }
+  tr.down td { color: var(--red); }
+  .role { font-size: 11px; color: var(--muted); font-weight: 500; letter-spacing: 0.06em; }
+
+  /* ---------- caption ---------- */
+  #caption {
+    border: 1px solid var(--line); border-left: 5px solid var(--blue);
+    border-radius: 12px; background: var(--panel); padding: 14px 20px;
+    font-size: 21px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 14px;
+    min-height: 62px;
+  }
+  #caption .dot {
+    width: 10px; height: 10px; border-radius: 50%; background: var(--blue); flex: none;
+  }
+  #caption.warn { border-left-color: var(--amber); }
+  #caption.warn .dot { background: var(--amber); }
+  #caption.bad { border-left-color: var(--red); }
+  #caption.bad .dot { background: var(--red); }
+  #caption.good { border-left-color: var(--green); }
+  #caption.good .dot { background: var(--green); }
+  #caption span.text { color: #dbe6f1; }
+
+  /* ---------- handshake ---------- */
+  #handshake {
+    border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+    padding: 10px 18px; display: flex; align-items: center; gap: 14px; min-height: 62px;
+  }
+  #handshake .title {
+    font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--muted); width: 132px; flex: none; font-weight: 700; line-height: 1.4;
+  }
+  .steps { display: flex; align-items: center; gap: 6px; flex: 1; }
+  .step {
+    flex: 1; text-align: center; padding: 9px 6px; border-radius: 9px; font-size: 13.5px;
+    letter-spacing: 0.02em; border: 1px solid #17232f; color: #4a5d70; white-space: nowrap;
+    transition: background 160ms, color 160ms, border-color 160ms;
+  }
+  .step.done { color: #04170d; background: var(--green); border-color: var(--green); font-weight: 700; }
+  .step.now { color: var(--text); border-color: var(--blue); background: rgba(77,163,255,0.14); font-weight: 600; }
+  .arrow { color: #223140; font-size: 13px; }
+  .handshake-meta { font-size: 13px; color: var(--muted); width: 190px; text-align: right; flex: none; line-height: 1.45; }
+  .nack { color: var(--red); font-weight: 700; }
+
+  /* ---------- ticker ---------- */
+  #ticker {
+    height: 92px; overflow: hidden; font-family: "SF Mono", "Consolas", "DejaVu Sans Mono", monospace;
+    font-size: 13px; line-height: 1.35; color: #64778a;
+    border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+    padding: 8px 16px;
+  }
+  #ticker div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #ticker .hl { color: #b9cbdd; }
+  #ticker .bad { color: var(--red); }
+  #ticker .warn { color: var(--amber); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">
+      <h1>RECAP-AODV</h1>
+      <p>Live view of the five-node network: routing, signed frames, epoch reconciliation</p>
+    </div>
+    <div class="spacer"></div>
+    <div class="legend">
+      <span><i style="background:#4da3ff"></i>control</span>
+      <span><i style="background:#ffc857"></i>DATA</span>
+      <span><i style="background:#ff5a5f"></i>down / dropped</span>
+    </div>
+    <div id="conn" class="pill">connecting</div>
+  </header>
+
+  <main>
+    <div id="canvas-wrap"><canvas id="net"></canvas></div>
+    <aside>
+      <div>
+        <h2>At a glance</h2>
+        <div class="stats">
+          <div class="stat"><div class="k">DATA sent</div><div class="v" id="v-sent">0</div></div>
+          <div class="stat good"><div class="k">Delivered</div><div class="v" id="v-delivered">0</div></div>
+          <div class="stat bad"><div class="k">Lost</div><div class="v" id="v-lost">0</div></div>
+          <div class="stat amber"><div class="k">Overhead</div><div class="v" id="v-overhead">-</div><div class="u">bytes / delivered</div></div>
+        </div>
+        <div class="recovery" id="v-recovery">no restart yet</div>
+      </div>
+      <div>
+        <h2>Nodes</h2>
+        <table>
+          <thead><tr><th>node</th><th>epoch</th><th>out</th><th>in</th><th>drop</th></tr></thead>
+          <tbody id="counters"></tbody>
+        </table>
+      </div>
+    </aside>
+  </main>
+
+  <section id="caption"><div class="dot"></div><span class="text" id="caption-text">Starting up, waiting for the first log line.</span></section>
+
+  <section id="handshake">
+    <div class="title">Restart<br />handshake</div>
+    <div class="steps" id="steps"></div>
+    <div class="handshake-meta" id="handshake-meta">idle</div>
+  </section>
+
+  <section id="ticker"></section>
+</div>
+
+<script>
+"use strict";
+
+/* ------------------------------------------------------------------
+ * What this page reads
+ * ------------------------------------------------------------------
+ * One JSON object per line, written by the nodes into logs/<letter>.log
+ * (contract section 11, names fixed in docs/DECISIONS.md):
+ *
+ *   {"ts":<ms>,"node":"A","event":"MSG_SEND|MSG_RECV|MSG_DROP|BOOT",
+ *    "peer":"B"|"-","msg":"HELLO|RREQ|RREP|RERR|DATA|REJOIN_ANNOUNCE|...",
+ *    "packet_id":"A-1-7"|"-","current_epoch":n,"sender_epoch":n,
+ *    "result":"OK"|"FAIL","reason":null|"HMAC_FAIL","extra":{...}}
+ *
+ * DATA lines carry extra.delivered / extra.final_dest / extra.forwarded_to,
+ * which is how a packet knows where it is going and when it has landed.
+ * Everything on screen comes from these lines; nothing is simulated.
+ * ------------------------------------------------------------------ */
+
+const STEPS = ["REJOIN_ANNOUNCE", "CHALLENGE", "EPOCH_PROOF",
+               "REJOIN_ACK", "REJOIN_CONFIRM", "REJOIN_READY"];
+const RECOVERY = new Set(STEPS.concat(["EPOCH_NACK"]));
+const DOWN_AFTER_MS = 2500;   // HELLO is sent every 1000 ms, so 2.5 s of silence means gone
+
+// Fixed layout for this project: A-B-E on top, A-C-D-E below. Unknown node ids
+// are placed on a circle so the page still works if the config changes.
+const LAYOUT = { A: [0.10, 0.50], B: [0.35, 0.22], C: [0.35, 0.78], D: [0.65, 0.78], E: [0.90, 0.50] };
+
+const state = {
+  nodes: {},
+  links: [],
+  flights: [],
+  landings: [],
+  handshakes: {},
+  currentHandshake: null,
+  paths: {},                 // packet_id -> hops seen so far
+  lastPath: null,            // hops of the last delivered DATA
+  lastDataAt: 0,
+  lastRouteAt: 0,
+  sourceId: null,            // the node generating test traffic (from its config)
+  totals: { bytes: 0, sends: 0, delivered: 0 },
+  recoveryMs: null,
+  pendingRecovery: null,
+  ticker: [],
+  dirty: true
+};
+
+const canvas = document.getElementById("net");
+const ctx = canvas.getContext("2d");
+const el = {
+  counters: document.getElementById("counters"),
+  steps: document.getElementById("steps"),
+  hsMeta: document.getElementById("handshake-meta"),
+  caption: document.getElementById("caption"),
+  captionText: document.getElementById("caption-text"),
+  ticker: document.getElementById("ticker"),
+  conn: document.getElementById("conn"),
+  sent: document.getElementById("v-sent"),
+  delivered: document.getElementById("v-delivered"),
+  lost: document.getElementById("v-lost"),
+  overhead: document.getElementById("v-overhead"),
+  recovery: document.getElementById("v-recovery")
+};
+
+function node(id) {
+  if (!state.nodes[id]) {
+    state.nodes[id] = { id, last: 0, epoch: 0, dataOut: 0, dataIn: 0, drops: 0,
+                        bootPulse: -1e9, flashUntil: 0, reason: "", activeUntil: 0 };
+  }
+  return state.nodes[id];
+}
+
+function link(a, b) {
+  const key = [a, b].sort().join("-");
+  let l = state.links.find(x => x.key === key);
+  if (!l) { l = { a: key.split("-")[0], b: key.split("-")[1], key, last: 0, label: "", labelUntil: 0 }; state.links.push(l); }
+  return l;
+}
+
+function isDown(id) {
+  const n = state.nodes[id];
+  return !!n && n.last > 0 && Date.now() - n.last > DOWN_AFTER_MS;
+}
+
+/* ------------------------------ one log line in ------------------------------ */
+function applyEvent(ev, replay) {
+  if (ev.kind === "reset") { resetView(); return; }
+  if (ev.kind !== "event" || !ev.node) return;
+
+  const n = node(ev.node);
+  const now = performance.now();
+  const ts = Number(ev.ts) || Date.now();
+  n.last = ts;
+  n.epoch = Number(ev.current_epoch) || n.epoch;
+  const isData = ev.msg === "DATA";
+
+  if (ev.event === "BOOT") {
+    if (ev.result !== "OK") { pushTicker(ev, "bad"); return; }
+    n.epoch = Number(ev.current_epoch) || n.epoch;
+    if (!replay) n.bootPulse = now;
+    if (n.epoch > 1) state.pendingRecovery = { node: ev.node, ts };
+    pushTicker(ev, "hl");
+    return;
+  }
+
+  if (ev.event === "MSG_SEND") {
+    const l = link(ev.node, ev.peer);
+    l.last = now; n.activeUntil = now + 400;
+    if (!isData) { l.label = ev.msg; l.labelUntil = now + 1100; }
+    if (isData) {
+      n.dataOut += 1;
+      (state.paths[ev.packet_id] = state.paths[ev.packet_id] || [ev.node]).push(ev.peer);
+    }
+    const bytes = ev.extra && Number(ev.extra.bytes);
+    if (bytes) { state.totals.bytes += bytes; state.totals.sends += 1; }
+    if (!replay) {
+      state.flights.push({ from: ev.node, to: ev.peer, msg: ev.msg,
+                           start: now, dur: isData ? 520 : 360, data: isData });
+    }
+    pushTicker(ev, isData ? "" : "hl");
+    return;
+  }
+
+  if (ev.event === "MSG_RECV") {
+    const l = link(ev.node, ev.peer);
+    l.last = now; n.activeUntil = now + 400;
+    if (!isData) { l.label = ev.msg; l.labelUntil = now + 1100; }
+    const delivered = ev.extra && ev.extra.delivered === true;
+    if (isData && delivered) {
+      n.dataIn += 1;
+      state.totals.delivered += 1;
+      state.lastPath = (state.paths[ev.packet_id] || []).slice();
+      state.lastDataAt = now;
+      if (!replay) state.landings.push({ node: ev.node, start: now });
+      if (state.pendingRecovery && ts >= state.pendingRecovery.ts) {
+        state.recoveryMs = ts - state.pendingRecovery.ts;
+        state.pendingRecovery = null;
+      }
+    }
+    if (ev.msg === "RREQ" || ev.msg === "RREP") state.lastRouteAt = now;
+    if (RECOVERY.has(ev.msg)) noteHandshake(ev, now);
+    pushTicker(ev, delivered ? "hl" : "");
+    return;
+  }
+
+  if (ev.event === "MSG_DROP") {
+    n.drops += 1; n.reason = ev.reason || "DROP";
+    if (!replay) n.flashUntil = now + 800;
+    pushTicker(ev, "bad");
+  }
+}
+
+function resetView() {
+  state.nodes = {}; state.links = []; state.flights = []; state.landings = [];
+  state.handshakes = {}; state.currentHandshake = null; state.paths = {};
+  state.lastPath = null; state.lastDataAt = 0; state.lastRouteAt = 0;
+  state.totals = { bytes: 0, sends: 0, delivered: 0 };
+  state.recoveryMs = null; state.pendingRecovery = null; state.ticker = [];
+  state.dirty = true;
+}
+
+/* ------------------------------ restart handshake ------------------------------ */
+function noteHandshake(ev, now) {
+  let hs = null;
+  if (ev.msg === "REJOIN_ANNOUNCE") {
+    // The node that just booted is the announcer (ev.peer); key the strip by it.
+    const restarted = ev.peer;
+    hs = state.handshakes[restarted];
+    if (!hs || now - hs.started > 5000) {
+      hs = { node: restarted, epoch: Number(ev.sender_epoch) || 0, peers: new Set(),
+             seen: new Set(["REJOIN_ANNOUNCE"]), nack: null, started: now };
+      state.handshakes[restarted] = hs;
+    }
+    hs.peers.add(ev.node);
+    hs.epoch = Number(ev.sender_epoch) || hs.epoch;
+    state.currentHandshake = hs;
+    state.dirty = true;
+    return;
+  }
+
+  hs = state.handshakes[ev.node] || state.handshakes[ev.peer] || state.currentHandshake;
+  if (ev.msg === "EPOCH_NACK") {
+    if (!hs) {
+      hs = { node: ev.node, epoch: Number(ev.current_epoch) || 0, peers: new Set([ev.peer]),
+             seen: new Set(), nack: null, started: now };
+      state.handshakes[ev.node] = hs;
+    }
+    hs.nack = ev.reason || "REPLAY";
+    state.currentHandshake = hs;
+    state.dirty = true;
+    return;
+  }
+  if (!hs || hs.nack) return;
+  // Both neighbours run the same six steps at once, so a step is filled when its
+  // message is seen and the highlight stays on the first step still missing.
+  if (STEPS.indexOf(ev.msg) >= 0) {
+    hs.seen.add(ev.msg);
+    state.currentHandshake = hs;
+    state.dirty = true;
+  }
+}
+
+/* ------------------------------ text panels ------------------------------ */
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function pushTicker(ev, cls) {
+  const bytes = ev.extra && ev.extra.bytes ? " bytes=" + ev.extra.bytes : "";
+  const extra = ev.msg === "DATA" && ev.extra
+    ? (ev.extra.delivered ? " delivered" : (ev.extra.final_dest ? " dest=" + ev.extra.final_dest : "")) : "";
+  const reason = ev.reason ? " reason=" + ev.reason : "";
+  const text = `${ev.node} ${ev.event} ${ev.msg !== "-" ? ev.msg : ""} ${ev.peer !== "-" ? "-> " + ev.peer : ""}${bytes}${extra}${reason}`
+    .replace(/\s+/g, " ").trim();
+  if (ev.msg === "HELLO") return;              // one per second per link would drown the rest
+  state.ticker.push({ text, cls: cls || "" });
+  if (state.ticker.length > 4) state.ticker.shift();
+  el.ticker.innerHTML = state.ticker.map(t => `<div class="${t.cls}">${escapeHtml(t.text)}</div>`).join("");
+}
+
+function renderSummary() {
+  const src = state.sourceId ? state.nodes[state.sourceId] : null;
+  const sent = src ? src.dataOut : Object.values(state.nodes).reduce((a, n) => a + n.dataOut, 0);
+  const delivered = state.totals.delivered;
+  el.sent.textContent = sent;
+  el.delivered.textContent = delivered;
+  el.lost.textContent = Math.max(0, sent - delivered);
+  el.lost.parentElement.className = "stat " + (Math.max(0, sent - delivered) > 0 ? "bad" : "good");
+  el.overhead.textContent = delivered > 0 && state.totals.sends > 0
+    ? (state.totals.bytes / delivered).toFixed(2) : "-";
+  el.recovery.innerHTML = state.recoveryMs !== null
+    ? `last restart recovered in <b>${state.recoveryMs} ms</b>`
+    : "no restart yet";
+}
+
+function renderCounters() {
+  el.counters.innerHTML = Object.keys(state.nodes).sort().map(id => {
+    const n = state.nodes[id];
+    const down = isDown(id);
+    const role = id === state.sourceId ? '<div class="role">traffic source</div>' : "";
+    return `<tr class="${down ? "down" : ""}"><td>${id}${down ? " DOWN" : ""}${role}</td>` +
+           `<td>${n.epoch || "-"}</td><td>${n.dataOut}</td><td>${n.dataIn}</td><td>${n.drops}</td></tr>`;
+  }).join("");
+}
+
+function renderHandshake() {
+  const hs = state.currentHandshake;
+  const next = hs ? STEPS.find(s => !hs.seen.has(s)) : null;
+  el.steps.innerHTML = STEPS.map((s, i) => {
+    let cls = "step";
+    if (hs && hs.seen.has(s)) cls += " done";
+    else if (hs && !hs.nack && s === next) cls += " now";
+    return `<div class="${cls}">${s.replace("REJOIN_", "REJOIN ")}</div>` +
+           (i < STEPS.length - 1 ? '<span class="arrow">&#8594;</span>' : "");
+  }).join("");
+  if (!hs) { el.hsMeta.textContent = "idle"; return; }
+  if (hs.nack) {
+    el.hsMeta.innerHTML = `<span class="nack">EPOCH_NACK ${escapeHtml(hs.nack)}</span><br>${escapeHtml(hs.node)} refused, epoch ${hs.epoch}`;
+  } else {
+    el.hsMeta.innerHTML = `${escapeHtml(hs.node)} restarted &middot; epoch ${hs.epoch}<br>peers ${escapeHtml(Array.from(hs.peers).join(", "))} &middot; ${hs.seen.size}/${STEPS.length} steps`;
+  }
+}
+
+/* One plain sentence describing what is happening right now. This is the line
+ * that has to make sense to someone who walks in mid-demo. */
+function renderCaption() {
+  const now = performance.now();
+  const hs = state.currentHandshake;
+  const down = Object.keys(state.nodes).filter(isDown);
+  let text, cls = "";
+
+  if (hs && hs.nack) {
+    text = `${hs.node} claimed an epoch that ${Array.from(hs.peers).join(" and ")} could not accept (${hs.nack}). The claim was refused and normal traffic continues.`;
+    cls = "bad";
+  } else if (hs && hs.seen.size < STEPS.length && now - hs.started < 20000) {
+    text = `${hs.node} restarted and is proving its new epoch ${hs.epoch} to ${Array.from(hs.peers).join(" and ")} - step ${hs.seen.size} of ${STEPS.length}.`;
+    cls = "warn";
+  } else if (hs && hs.seen.size === STEPS.length && now - hs.started < 12000) {
+    text = `${hs.node} reconciled with ${Array.from(hs.peers).join(" and ")} at epoch ${hs.epoch}. DATA is flowing again.`;
+    cls = "good";
+  } else if (down.length) {
+    const alt = state.lastPath && state.lastPath.includes("C") && state.lastPath.includes("D");
+    text = alt
+      ? `${down.join(" and ")} is down. Traffic has moved to the alternate path A - C - D - E.`
+      : `${down.join(" and ")} is down. The neighbours are looking for another route.`;
+    cls = "bad";
+  } else if (now - state.lastDataAt < 2500 && state.lastPath && state.lastPath.length > 1) {
+    text = `DATA is travelling ${state.lastPath.join(" -> ")} and landing at the destination.`;
+    cls = "good";
+  } else if (now - state.lastRouteAt < 3000) {
+    text = "A is discovering a route to E: RREQ floods out, RREP comes back, then DATA follows.";
+  } else {
+    text = "All five nodes are up and exchanging HELLO beacons every second. Waiting for traffic.";
+  }
+  el.caption.className = cls;
+  el.captionText.textContent = text;
+}
+
+/* ------------------------------ drawing ------------------------------ */
+function resize() {
+  const wrap = canvas.parentElement;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(wrap.clientWidth * dpr));
+  canvas.height = Math.max(1, Math.floor(wrap.clientHeight * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function nodePos(id, w, h) {
+  const p = LAYOUT[id];
+  if (p) return [p[0] * w, p[1] * h];
+  const ids = Object.keys(state.nodes).sort();
+  const i = Math.max(0, ids.indexOf(id));
+  const angle = (2 * Math.PI * i) / Math.max(1, ids.length) - Math.PI / 2;
+  return [w / 2 + Math.cos(angle) * w * 0.36, h / 2 + Math.sin(angle) * h * 0.36];
+}
+
+const smooth = t => t * t * (3 - 2 * t);
+
+function draw() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const now = performance.now();
+  ctx.clearRect(0, 0, w, h);
+
+  const ids = Object.keys(state.nodes);
+  const pos = {};
+  ids.forEach(id => { pos[id] = nodePos(id, w, h); });
+  const r = Math.max(38, Math.min(62, Math.min(w, h) * 0.085));
+
+  // links
+  state.links.forEach(l => {
+    const pa = pos[l.a], pb = pos[l.b];
+    if (!pa || !pb) return;
+    const active = now - l.last < 500;
+    const down = isDown(l.a) || isDown(l.b);
+    ctx.beginPath();
+    ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]);
+    ctx.setLineDash(down ? [8, 8] : []);
+    ctx.strokeStyle = down ? "rgba(255,90,95,0.32)" : active ? "rgba(77,163,255,0.65)" : "#182634";
+    ctx.lineWidth = active && !down ? 3.5 : 2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (l.label && now < l.labelUntil) {
+      const mx = (pa[0] + pb[0]) / 2, my = (pa[1] + pb[1]) / 2;
+      const alpha = Math.min(1, (l.labelUntil - now) / 350);
+      ctx.font = "600 15px Inter, Segoe UI, sans-serif";
+      const tw = ctx.measureText(l.label).width;
+      ctx.fillStyle = `rgba(8,13,19,${0.85 * alpha})`;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(mx - tw / 2 - 9, my - 26, tw + 18, 22, 11);
+      else ctx.rect(mx - tw / 2 - 9, my - 26, tw + 18, 22);
+      ctx.fill();
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = `rgba(214,232,250,${0.55 + 0.45 * alpha})`;
+      ctx.fillText(l.label, mx, my - 14);
+    }
+  });
+
+  // messages in flight
+  state.flights = state.flights.filter(f => now - f.start < f.dur);
+  state.flights.forEach(f => {
+    const pa = pos[f.from], pb = pos[f.to];
+    if (!pa || !pb) return;
+    const t = smooth(Math.min(1, (now - f.start) / f.dur));
+    const x = pa[0] + (pb[0] - pa[0]) * t, y = pa[1] + (pb[1] - pa[1]) * t;
+    const tx = pa[0] + (pb[0] - pa[0]) * Math.max(0, t - 0.25);
+    const ty = pa[1] + (pb[1] - pa[1]) * Math.max(0, t - 0.25);
+
+    ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(x, y);
+    ctx.strokeStyle = f.data ? "rgba(255,200,87,0.6)" : "rgba(77,163,255,0.55)";
+    ctx.lineWidth = f.data ? 5 : 3;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(x, y, f.data ? 10 : 6, 0, Math.PI * 2);
+    ctx.fillStyle = f.data ? "#ffc857" : "#4da3ff";
+    ctx.shadowColor = f.data ? "rgba(255,200,87,0.95)" : "rgba(77,163,255,0.95)";
+    ctx.shadowBlur = f.data ? 18 : 12;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  });
+
+  // DATA arrival ripple
+  state.landings = state.landings.filter(l => now - l.start < 750);
+  state.landings.forEach(l => {
+    const p = pos[l.node]; if (!p) return;
+    const t = (now - l.start) / 750;
+    ctx.beginPath();
+    ctx.arc(p[0], p[1], r + 4 + 22 * t, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,200,87,${0.6 * (1 - t)})`;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  });
+
+  // nodes
+  ids.forEach(id => {
+    const n = state.nodes[id];
+    const [x, y] = pos[id];
+    const down = isDown(id);
+    const flash = now < n.flashUntil;
+    const booting = n.bootPulse > 0 && now - n.bootPulse < 900;
+    const active = now < n.activeUntil;
+
+    if (booting) {
+      const t = (now - n.bootPulse) / 900;
+      ctx.beginPath(); ctx.arc(x, y, r + 8 + 34 * t, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(61,220,132,${0.85 * (1 - t)})`;
+      ctx.lineWidth = 4; ctx.stroke();
+    }
+
+    const g = ctx.createRadialGradient(x, y - r * 0.3, r * 0.2, x, y, r);
+    g.addColorStop(0, down ? "#2a1013" : active ? "#152434" : "#101b26");
+    g.addColorStop(1, down ? "#1a0a0c" : "#0a121a");
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = g; ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = down ? "#ff5a5f" : flash ? "#ff5a5f" : booting ? "#3ddc84" : active ? "#3f6c96" : "#25384a";
+    ctx.stroke();
+
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = `700 ${Math.round(r * 0.92)}px Inter, Segoe UI, sans-serif`;
+    ctx.fillStyle = down ? "#ff9a9d" : "#eef4fa";
+    ctx.fillText(id, x, y - r * 0.12);
+    ctx.font = `600 ${Math.round(r * 0.30)}px Inter, Segoe UI, sans-serif`;
+    ctx.fillStyle = down ? "#ff9a9d" : (n.epoch > 1 ? "#ffc857" : "#7f93a8");
+    ctx.fillText(down ? "DOWN" : "epoch " + (n.epoch || "-"), x, y + r * 0.46);
+
+    if (id === state.sourceId) {
+      ctx.font = "600 11px Inter, Segoe UI, sans-serif";
+      ctx.fillStyle = "#5d7386";
+      ctx.fillText("TRAFFIC SOURCE", x, y + r + 20);
+    }
+    if (flash && n.reason) {
+      ctx.font = "700 15px Inter, Segoe UI, sans-serif";
+      ctx.fillStyle = "#ff5a5f";
+      ctx.fillText(n.reason, x, y + r + 40);
+    }
+  });
+}
+
+/* ------------------------------ loop and connection ------------------------------ */
+let lastPanels = 0;
+function frame() {
+  draw();
+  const now = performance.now();
+  if (now - lastPanels > 180) {
+    lastPanels = now;
+    renderSummary();
+    renderCounters();
+    renderCaption();
+    if (state.dirty) { renderHandshake(); state.dirty = false; }
+    if (state.currentHandshake) renderHandshake();
+  }
+  requestAnimationFrame(frame);
+}
+
+async function start() {
+  renderHandshake();
+  try {
+    const snap = await (await fetch("/state")).json();
+    Object.keys(snap.nodes).forEach(id => node(id));
+    snap.links.forEach(([a, b]) => link(a, b));
+    const src = Object.values(snap.nodes).find(n => n.traffic);
+    state.sourceId = src ? src.id : null;
+    snap.events.forEach(ev => applyEvent(ev, true));
+  } catch (e) { /* the live stream still works without the snapshot */ }
+
+  const es = new EventSource("/events");
+  es.onopen = () => { el.conn.textContent = "live"; el.conn.className = "pill live"; };
+  es.onerror = () => { el.conn.textContent = "reconnecting"; el.conn.className = "pill dead"; };
+  es.onmessage = m => { try { applyEvent(JSON.parse(m.data), false); } catch (e) {} };
+}
+
+window.addEventListener("resize", resize);
+document.addEventListener("keydown", e => {
+  if (e.key === "f") document.documentElement.requestFullscreen?.();
+});
+
+resize();
+start();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

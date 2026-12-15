@@ -1,2 +1,4 @@
 # This repository is C++17 only. The contract PDF is documentation, not source.
 docs/*.pdf linguist-documentation
+# The live visualiser is a demo tool, not part of the C++ sources.
+ui/* linguist-vendored

@@ -31,9 +31,8 @@ bool AodvEngine::start_route_discovery(const std::string& destination,
                  destination_sequence, 0, kRreqInitialTtl};
     const auto key = duplicate_key(request);
     if (!seen_rreq_.emplace(key, now).second) {
-        recap::log("MSG_DROP", "-", "RREQ", key, 0, 0, 0,
-                   static_cast<std::int64_t>(own_epoch), 0, false, "DUPLICATE_RREQ",
-                   R"({"layer":"aodv"})");
+        // Duplicate RREQ: ignored silently, it is not a MSG_DROP (section 11
+        // reasons are HMAC_FAIL / EPOCH_MISMATCH).
         return false;
     }
     fanout_rreq(request, "", own_epoch);
@@ -52,16 +51,30 @@ bool AodvEngine::receive_rreq(const Rreq& request,
 
     const auto key = duplicate_key(request);
     const auto local_epoch = static_cast<std::int64_t>(own_epoch);
-    if (!seen_rreq_.emplace(key, now).second) {
-        recap::log("MSG_DROP", incoming_neighbor, "RREQ", key, 0, 0, 0, local_epoch,
-                   0, false, "DUPLICATE_RREQ", R"({"layer":"aodv"})");
-        return false;
-    }
-
     // The receiver has consumed one hop. Do not underflow or forward a zero TTL.
     Rreq updated = request;
     updated.hop_count += 1;
     if (updated.ttl > 0) updated.ttl -= 1;
+
+    if (!seen_rreq_.emplace(key, now).second) {
+        // Duplicate RREQ: ignored silently, it is not a MSG_DROP. One exception:
+        // a destination answers a copy that arrived over a shorter path, so the
+        // originator can install the shortest route when several copies reach the
+        // destination within the same millisecond.
+        if (request.destination_id == self_id_ && is_ready_neighbor(incoming_neighbor)) {
+            auto* shorter = find_reverse_route(request.originator_id, now);
+            if (shorter != nullptr && updated.hop_count < shorter->hop_count) {
+                shorter->next_hop = incoming_neighbor;
+                shorter->hop_count = updated.hop_count;
+                shorter->last_used = now;
+                const auto better_sequence = std::max<std::uint64_t>(1, request.destination_sequence);
+                Rrep better_reply{request.originator_id, self_id_, better_sequence, 0};
+                if (send_rrep_) send_rrep_(incoming_neighbor, better_reply);
+                return true;
+            }
+        }
+        return false;
+    }
 
     auto* reverse = find_reverse_route(request.originator_id, now);
     const bool install_reverse = !reverse || request.originator_epoch > reverse->originator_epoch ||
@@ -89,8 +102,7 @@ bool AodvEngine::receive_rreq(const Rreq& request,
         if (send_rrep_ && is_ready_neighbor(reverse->next_hop)) {
             reverse->last_used = now;
             const auto next_hop = reverse->next_hop;
-            recap::log("MSG_SEND", next_hop, "RREP", "-", 0, 0, 0, local_epoch, 0, true,
-                       "", R"({"layer":"aodv","action":"reply"})");
+            // The transport writes the MSG_SEND line, with extra.bytes.
             send_rrep_(next_hop, reply);
         }
         return true;
@@ -125,15 +137,11 @@ bool AodvEngine::is_ready_neighbor(const std::string& id) const {
 
 void AodvEngine::fanout_rreq(const Rreq& request, const std::string& except_neighbor,
                              std::uint64_t own_epoch) {
+    (void)own_epoch;  // the transport writes the MSG_SEND line, with extra.bytes
     if (!send_rreq_) return;
-    const auto key = duplicate_key(request);
-    const auto extra = except_neighbor.empty() ? R"({"layer":"aodv","action":"originate"})"
-                                               : R"({"layer":"aodv","action":"forward"})";
     for (const auto& [neighbor_id, ready] : neighbors_) {
         if (ready && neighbor_id != except_neighbor) {
             // The transport owns the wire log, including the serialized byte count.
-            recap::log("MSG_SEND", neighbor_id, "RREQ", key, 0, 0, 0,
-                       static_cast<std::int64_t>(own_epoch), 0, true, "", extra);
             send_rreq_(neighbor_id, request);
         }
     }

@@ -131,10 +131,10 @@ const long long EXPECTED_PACKETS = 50;
 const char* const PACKET_RANGE = "1-50";
 
 // Section 5 frame format. One ambiguity: does the HMAC cover the 0x1F separator
-// as well as the JSON prefix? "على كل ما قبله" reads as everything before the
-// MAC, so the separator is included; flip this if the nodes disagree (a wrong
-// guess shows up as reason=HMAC_FAIL on every injected packet).
-const bool MAC_COVERS_SEPARATOR = true;
+// as well as the JSON prefix? Settled 2026-12-15: the prefix only, which is what
+// the section 5 worked example computes (8a01db65... for the example frame).
+// Flipping this shows up as reason=HMAC_FAIL on every injected packet.
+const bool MAC_COVERS_SEPARATOR = false;
 // Where a DATA frame carries the epoch. Section 6 shows boot_epoch on HELLO,
 // REJOIN_ANNOUNCE, EPOCH_PROOF, REJOIN_ACK and REJOIN_CONFIRM, so that is the
 // spelling used here; a node that uses another name answers HMAC_FAIL/REPLAY.
@@ -2719,6 +2719,26 @@ public:
         check(true, "المسار البديل A-C-D-E اشتغل بعد موت B",
               "A→C، C→D، D→E، و " + std::to_string(arrived) + " حزمة وصلت E");
 
+        // The RREPs that rebuild the route are written by C and D around the same
+        // moment as the first DATA on the alternate path, so wait for them instead
+        // of reading whatever the log holds at this instant. If they really never
+        // come, the wait times out and the check below still reports it with its
+        // original message.
+        try {
+            wait_until(
+                [kill_ts](const std::vector<Row>& rows_) {
+                    for (const Row& row : rows_) {
+                        if (msg_of(row) != "RREP") continue;
+                        if (ts_of(row) < kill_ts) continue;
+                        return true;
+                    }
+                    return false;
+                },
+                RECOVERY_TIMEOUT_S, std::string("RREP يعيد بناء المسار بعد موت B"));
+        } catch (const WaitTimeout& error) {
+            note(std::string("استنيت RREP بعد موت B ومالقيتوش: ") + error.what());
+        }
+
         std::vector<Row> snapshot = rows();
         std::set<std::string> rrep_nodes;
         for (const Row& row : snapshot) {
@@ -2750,6 +2770,27 @@ public:
                 first_data_ts = ts_of(row);
                 break;
             }
+        }
+
+        // Liveness, without racing the traffic generator: A sends a burst of 50
+        // packets and then idles for repeat_interval_ms, so a restart that lands in
+        // that gap leaves no A send at the instant we look, even though the route
+        // never went away. Wait for the first A DATA send at or after the rejoin,
+        // then read the same rows this check has always read.
+        try {
+            wait_until(
+                [rejoin_ts](const std::vector<Row>& rows_) {
+                    for (const Row& row : rows_) {
+                        if (ts_of(row) < rejoin_ts) continue;
+                        if (!is_data_send(row)) continue;
+                        if (node_of(row) != "A") continue;
+                        return true;
+                    }
+                    return false;
+                },
+                RECOVERY_TIMEOUT_S, std::string("A يبعت DATA بعد رجوع B"));
+        } catch (const WaitTimeout& error) {
+            note(std::string("استنيت DATA من A بعد رجوع B ومالقيتها: ") + error.what());
         }
 
         snapshot = rows();
