@@ -1040,22 +1040,17 @@ void NodeRuntime::handle_decoded_message(const Message& msg,
             break;
         }
         case MessageType::RERR:
+            if (hooks_.on_rerr_message) {
+                hooks_.on_rerr_message(msg, peer_id);
+            } else {
+                handle_rerr_message(msg, peer_id, now_ms);
+            }
+            break;
         case MessageType::RERR_ACK:
             if (hooks_.on_rerr_message) {
                 hooks_.on_rerr_message(msg, peer_id);
             } else {
-                recap::log(events::MSG_RECV,
-                           peer_id,
-                           to_string(msg.type),
-                           pid,
-                           static_cast<std::int64_t>(msg.tx),
-                           sender_ep,
-                           curr_ep,
-                           curr_ep,
-                           0,
-                           true,
-                           "",
-                           "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
+                handle_rerr_ack_message(msg, peer_id, now_ms);
             }
             break;
         case MessageType::DATA:
@@ -1173,6 +1168,62 @@ void NodeRuntime::handle_data_message(const Message& msg, const std::string& pee
                        bytes_extra + ",\"delivered\":false,\"forwarded_to\":null}");
             return;
     }
+}
+
+void NodeRuntime::handle_rerr_message(const Message& msg, const std::string& peer_id,
+                                      std::int64_t /*now_ms*/) {
+    const std::string pid = msg.packet_id.empty() ? std::string("-") : msg.packet_id;
+    const std::int64_t sender_ep = static_cast<std::int64_t>(msg.boot_epoch);
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+
+    // Contract section 10: the neighbour declares this destination unreachable
+    // through it, so only the route that runs through that neighbour dies and the
+    // next lookup starts a fresh discovery.
+    const bool dropped = aodv_.drop_route_via(peer_id, msg.unreachable);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "RERR",
+               pid,
+               static_cast<std::int64_t>(msg.tx),
+               sender_ep,
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + ",\"unreachable\":\"" +
+                   msg.unreachable + "\",\"route_dropped\":" + (dropped ? "true" : "false") +
+                   ",\"precursors\":" + std::to_string(msg.precursors.size()) + "}");
+
+    // Section 6: RERR_ACK is what stops the sender's retries.
+    Message ack;
+    ack.type = MessageType::RERR_ACK;
+    ack.rerr_id = msg.rerr_id;
+    send_message(peer_id, std::move(ack));
+}
+
+void NodeRuntime::handle_rerr_ack_message(const Message& msg, const std::string& peer_id,
+                                          std::int64_t /*now_ms*/) {
+    const std::string pid = msg.packet_id.empty() ? std::string("-") : msg.packet_id;
+    const std::int64_t sender_ep = static_cast<std::int64_t>(msg.boot_epoch);
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+
+    // Contract section 10: an ACK stops the retries for that RERR towards that
+    // neighbour. A duplicate ACK changes nothing.
+    const bool stopped = rerr_outbox_.on_ack(msg.rerr_id, peer_id);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "RERR_ACK",
+               pid,
+               static_cast<std::int64_t>(msg.tx),
+               sender_ep,
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + ",\"retry_stopped\":" +
+                   (stopped ? "true" : "false") + "}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1327,7 +1378,7 @@ void NodeRuntime::handle_challenge(const Message& msg, const std::string& peer_i
 }
 
 void NodeRuntime::handle_epoch_proof(const Message& msg, const std::string& peer_id,
-                                     std::int64_t /*now_ms*/) {
+                                     std::int64_t now_ms) {
     PeerRuntime* peer = find_peer_by_id_mut(peer_id);
     if (!peer) return;
     const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
@@ -1362,23 +1413,43 @@ void NodeRuntime::handle_epoch_proof(const Message& msg, const std::string& peer
         return;
     }
 
-    // GBRC order (section 10): verify -> persist -> invalidate -> send. Any
-    // failure leaves everything as it was.
+    // GBRC order (section 10): verify -> persist -> invalidate -> send. The
+    // transaction itself lives in src/gbrc.cpp; any failure leaves everything as
+    // it was and no ACK goes out.
     const std::uint64_t previous_epoch = peer->has_accepted_epoch ? peer->accepted_epoch : 0;
     peer->accepted_epoch = msg.boot_epoch;
     peer->has_accepted_epoch = true;
     peer->tx_id = transaction_id_for(msg.challenge_nonce, msg.boot_epoch);
     peer->rejoin_confirmed = false;
     peer->pending_nonce.clear();
-    if (!persist_peer_epochs()) {
+
+    // Who a RERR about a dead route is owed to: every neighbour that is READY now,
+    // except the peer whose epoch is being committed. Section 10 says precursors;
+    // this build keeps no precursor list, so these are the neighbours told.
+    std::vector<std::string> rerr_neighbours;
+    for (const auto& other_id : peer_order_) {
+        const PeerRuntime& other = peers_.at(other_id);
+        if (other_id == peer_id) continue;
+        if (other.state == NeighborState::READY && other.tx_ready && other.rx_ready) {
+            rerr_neighbours.push_back(other_id);
+        }
+    }
+
+    GbrcSteps steps;
+    steps.persist = [this]() { return persist_peer_epochs(); };
+    steps.invalidate = [this](const std::string& next_hop) {
+        std::vector<InvalidatedRoute> dead;
+        for (const auto& destination : aodv_.invalidate_routes_via(next_hop)) {
+            dead.emplace_back(destination, aodv_.route_seq_hint(destination).value_or(0));
+        }
+        return dead;
+    };
+    const GbrcOutcome outcome = gbrc_commit(steps, rerr_outbox_, peer_id, rerr_neighbours, now_ms);
+    if (!outcome.committed) {
         peer->accepted_epoch = previous_epoch;
         peer->has_accepted_epoch = previous_epoch != 0;
         return;  // nothing changed, no ACK: the transaction did not happen
     }
-    // Invalidate: routes through this neighbour die with its old epoch. The next
-    // lookup drops them (a route whose next hop is not a READY neighbour is not
-    // usable), so re-discovery happens on demand. RERR to precursors is the
-    // rerr module's part and is not sent here.
     peer->state = NeighborState::PENDING;
     peer->tx_ready = false;
     peer->rx_ready = false;
@@ -1514,6 +1585,37 @@ void NodeRuntime::handle_timers(std::int64_t now_ms) {
             update_node_state();
             sync_aodv_neighbors();
         }
+    }
+
+    // Contract section 10: the RERR outbox. One RERR per affected destination per
+    // neighbour, retried on RERR_RETRY_MS until a RERR_ACK stops it.
+    for (const RerrEntry& entry : rerr_outbox_.ready(now_ms)) {
+        Message rerr;
+        rerr.type = MessageType::RERR;
+        rerr.rerr_id = entry.rerr_id;
+        rerr.unreachable = entry.destination;
+        rerr.dest_seq = entry.dest_seq;
+        rerr.precursors = entry.precursors;
+        if (send_message(entry.neighbour, std::move(rerr))) {
+            rerr_outbox_.mark_sent(entry, now_ms);
+        }
+    }
+    for (const RerrEntry& entry : rerr_outbox_.reap(now_ms)) {
+        // Section 10: after the three attempts RETRY_PENDING is logged and the
+        // dead route stays out of the table.
+        recap::log(events::RETRY_PENDING,
+                   entry.neighbour,
+                   "RERR",
+                   entry.rerr_id,
+                   0,
+                   static_cast<std::int64_t>(boot_epoch_),
+                   0,
+                   static_cast<std::int64_t>(boot_epoch_),
+                   0,
+                   false,
+                   "",
+                   "{\"attempts\":" + std::to_string(entry.attempts) + ",\"unreachable\":\"" +
+                       entry.destination + "\"}");
     }
 
     if (hooks_.on_tick) {

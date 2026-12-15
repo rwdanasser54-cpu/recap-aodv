@@ -94,6 +94,12 @@ std::optional<std::uint64_t> RouteTable::seq_hint(const std::string& destination
     return it->second;
 }
 
+void RouteTable::raise_seq_hint(const std::string& destination, std::uint64_t seq) {
+    if (destination.empty()) return;
+    auto& hint = seq_hints_[destination];
+    hint = std::max(hint, seq);
+}
+
 std::size_t RouteTable::purge_expired(TimePoint now) {
     std::size_t removed = 0;
     for (auto it = entries_.begin(); it != entries_.end();) {

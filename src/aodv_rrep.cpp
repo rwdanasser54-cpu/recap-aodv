@@ -95,4 +95,25 @@ bool AodvEngine::install_route(Route route, Clock::time_point now) {
     return routes_.install(candidate, now);
 }
 
+std::vector<std::string> AodvEngine::invalidate_routes_via(const std::string& next_hop) {
+    return routes_.invalidate_by_next_hop(next_hop);
+}
+
+std::optional<std::uint64_t> AodvEngine::route_seq_hint(const std::string& destination) const {
+    return routes_.seq_hint(destination);
+}
+
+bool AodvEngine::drop_route_via(const std::string& next_hop, const std::string& destination) {
+    if (next_hop.empty() || destination.empty()) return false;
+    // Only a route that runs through the neighbour that sent the RERR is affected;
+    // dropping any other route to that destination would throw away a working path
+    // the neighbour knows nothing about.
+    const auto entry = routes_.probe(destination, now_(), next_hop_usable());
+    if (entry.status != RouteTable::Status::Found || entry.entry.next_hop != next_hop) {
+        return false;
+    }
+    routes_.raise_seq_hint(destination, entry.entry.dest_seq + DEST_SEQ_STEP);
+    return routes_.erase(destination);
+}
+
 } // namespace recap

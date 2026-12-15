@@ -87,6 +87,16 @@ public:
     std::optional<Route> find_route(const std::string& destination);
     // Prunes expired entries before returning the live deduplication count.
     std::size_t seen_rreq_count();
+    // Contract section 10: every route through this neighbour dies and each
+    // destination sequence number is raised by DEST_SEQ_STEP. Returns the
+    // destinations that were invalidated.
+    std::vector<std::string> invalidate_routes_via(const std::string& next_hop);
+    // The sequence number a destination has to be asked for at least.
+    std::optional<std::uint64_t> route_seq_hint(const std::string& destination) const;
+    // A RERR from `next_hop` says that destination is unreachable through it: only
+    // the routes that actually run through `next_hop` die, and the destination
+    // sequence number is raised so the next discovery asks for a fresher one.
+    bool drop_route_via(const std::string& next_hop, const std::string& destination);
 
 private:
     struct ReverseRoute {
@@ -105,6 +115,7 @@ private:
     bool install_route(Route route, Clock::time_point now);
     // A next hop is usable while it is this node itself or a READY neighbour.
     RouteTable::NextHopUsable next_hop_usable() const;
+
 
     std::string self_id_;
     Now now_;

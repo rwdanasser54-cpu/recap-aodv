@@ -3,6 +3,7 @@
 
 #include "recap/aodv.hpp"
 #include "recap/message_codec.hpp"
+#include "recap/gbrc.hpp"
 #include "recap/route_table.hpp"
 #include "recap/types.hpp"
 #include "recap/udp_transport.hpp"
@@ -105,6 +106,11 @@ private:
     // re-encapsulate the frame and send it to the next hop of the route.
     void handle_data_message(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
 
+    // RERR / RERR_ACK, contract sections 6 and 10.
+    void handle_rerr_message(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+    void handle_rerr_ack_message(const Message& msg, const std::string& peer_id,
+                                 std::int64_t now_ms);
+
     // Reconciliation, contract section 9 (REJOIN_ANNOUNCE -> CHALLENGE ->
     // EPOCH_PROOF -> REJOIN_ACK -> REJOIN_CONFIRM -> REJOIN_READY).
     void handle_rejoin_announce(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
@@ -134,6 +140,9 @@ private:
     // DATA forwarding decisions (contract section 6, Aya's module). Configured in
     // init(), because it asks the node for routes and for discovery.
     DataForwarder data_forward_;
+    // RERR outbox (contract section 10, Doha's module): queued RERRs, their
+    // retries and their ACKs.
+    RerrOutbox rerr_outbox_;
 
     NodeState state_ = NodeState::BOOTSTRAP;
     volatile std::sig_atomic_t stop_requested_ = 0;

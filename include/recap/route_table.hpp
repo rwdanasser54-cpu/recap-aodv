@@ -75,6 +75,9 @@ public:
     // The sequence number a destination must be asked for at least, taken from the
     // routes seen so far and from invalidations.
     std::optional<std::uint64_t> seq_hint(const std::string& destination) const;
+    // Raise the sequence number a destination must be asked for at least
+    // (contract section 10: DEST_SEQ_STEP after a route dies).
+    void raise_seq_hint(const std::string& destination, std::uint64_t seq);
     std::size_t purge_expired(TimePoint now);
     void clear();
     std::size_t size() const { return entries_.size(); }
