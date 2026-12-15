@@ -40,10 +40,28 @@ bool AodvEngine::receive_rrep(const Rrep& reply,
 
 std::optional<Route> AodvEngine::find_route(const std::string& destination) {
     const auto now = now_();
-    auto* entry = find_live_route(destination, now);
-    if (!entry || !entry->route.valid) return std::nullopt;
-    entry->last_used = now;
-    return entry->route;
+    // A successful lookup counts as using the route and refreshes its lifetime
+    // (contract section 6, route maintenance).
+    const auto result = routes_.lookup(destination, now, next_hop_usable());
+    switch (result.status) {
+        case RouteTable::Status::Found:
+            return Route{result.entry.destination, result.entry.next_hop, result.entry.dest_seq,
+                         result.entry.hop_count, true};
+        case RouteTable::Status::Expired:
+            recap::log("MSG_DROP", result.entry.next_hop, "RREP", "-", 0, 0, 0, 0, 0,
+                       false, "ROUTE_EXPIRED", R"({"layer":"aodv","route":"forward"})");
+            return std::nullopt;
+        case RouteTable::Status::NextHopUnusable:
+        case RouteTable::Status::Missing:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+RouteTable::NextHopUsable AodvEngine::next_hop_usable() const {
+    return [this](const std::string& next_hop) {
+        return next_hop == self_id_ || is_ready_neighbor(next_hop);
+    };
 }
 
 AodvEngine::ReverseRoute* AodvEngine::find_reverse_route(const std::string& originator,
@@ -59,37 +77,22 @@ AodvEngine::ReverseRoute* AodvEngine::find_reverse_route(const std::string& orig
     return &it->second;
 }
 
-AodvEngine::TimedRoute* AodvEngine::find_live_route(const std::string& destination,
-                                                  Clock::time_point now) {
-    const auto it = routes_.find(destination);
-    if (it == routes_.end()) return nullptr;
-    if (now - it->second.last_used >= kRouteLifetime) {
-        recap::log("MSG_DROP", it->second.route.next_hop, "RREP", "-", 0, 0, 0, 0, 0,
-                   false, "ROUTE_EXPIRED", R"({"layer":"aodv","route":"forward"})");
-        routes_.erase(it);
-        return nullptr;
-    }
-    // A route whose next hop is no longer a READY neighbour is dead (the link
-    // went away, or that neighbour came back with a new epoch). Drop it here so
-    // the next lookup starts a fresh discovery instead of sending into a hole.
-    if (it->second.route.next_hop != self_id_ &&
-        !is_ready_neighbor(it->second.route.next_hop)) {
-        routes_.erase(it);
-        return nullptr;
-    }
-    return &it->second;
-}
-
 bool AodvEngine::install_route(Route route, Clock::time_point now) {
-    const auto* existing = find_live_route(route.destination_id, now);
-    if (!existing || route.destination_sequence > existing->route.destination_sequence ||
-        (route.destination_sequence == existing->route.destination_sequence &&
-         route.hop_count < existing->route.hop_count)) {
-        const auto destination = route.destination_id;
-        routes_.insert_or_assign(destination, TimedRoute{std::move(route), now});
-        return true;
+    // The existing entry is probed first, exactly as before: a route that has
+    // expired, or whose next hop is no longer a READY neighbour, is dropped (and
+    // an expiry is logged once) before the new route is compared against it.
+    const auto existing = routes_.probe(route.destination_id, now, next_hop_usable());
+    if (existing.status == RouteTable::Status::Expired) {
+        recap::log("MSG_DROP", existing.entry.next_hop, "RREP", "-", 0, 0, 0, 0, 0,
+                   false, "ROUTE_EXPIRED", R"({"layer":"aodv","route":"forward"})");
     }
-    return false;
+    const RouteEntry candidate{route.destination_id, route.next_hop,
+                               route.destination_sequence, route.hop_count};
+    if (existing.status == RouteTable::Status::Found &&
+        !RouteTable::supersedes(candidate, existing.entry)) {
+        return false;
+    }
+    return routes_.install(candidate, now);
 }
 
 } // namespace recap

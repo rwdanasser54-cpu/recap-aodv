@@ -535,7 +535,27 @@ bool NodeRuntime::init(std::string& error) {
             send_message(peer_id, std::move(m));
         });
 
+    // DATA forwarding module (contract section 6, Aya's files). It asks the node
+    // for a route and, when there is none, for a discovery; the node keeps the
+    // AODV engine, the pacing of discovery, the wire log and the transport.
+    data_forward_.configure(
+        config_.node_id,
+        [this](const std::string& destination) -> std::optional<RouteEntry> {
+            const auto route = aodv_.find_route(destination);
+            if (!route) return std::nullopt;
+            return RouteEntry{route->destination_id, route->next_hop,
+                              route->destination_sequence, route->hop_count};
+        },
+        [this](const std::string& destination, std::int64_t now_ms) {
+            // At most one discovery request per RREP_WAIT_MS, on the same timer
+            // the traffic generator uses.
+            if (last_rreq_sent_ms_ != 0 && (now_ms - last_rreq_sent_ms_) < RREP_WAIT_MS) return;
+            aodv_.start_route_discovery(destination, own_dest_seq_, boot_epoch_, next_rreq_id_++);
+            last_rreq_sent_ms_ = now_ms;
+        });
+
     recap::log(events::BOOT,
+
                "-",
                "-",
                "-",
@@ -1058,33 +1078,34 @@ void NodeRuntime::handle_data_message(const Message& msg, const std::string& pee
     const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
     const std::string bytes_extra = "{\"bytes\":" + std::to_string(last_recv_bytes_);
 
+    // The payload layout (the final destination travels inside app_payload) stays
+    // in the one place that defines it. The forwarding decision itself lives in
+    // src/data_forward.cpp: deliver, forward, TTL expired, no route, unaddressed.
     std::string final_dest;
     std::string body;
     const bool addressed = decode_app_payload(msg.app_payload, final_dest, body);
 
-    // 1. Delivery: this node is the final destination named in the payload.
-    if (addressed && final_dest == config_.node_id) {
-        recap::log(events::MSG_RECV,
-                   peer_id,
-                   "DATA",
-                   pid,
-                   static_cast<std::int64_t>(msg.tx),
-                   sender_ep,
-                   curr_ep,
-                   curr_ep,
-                   static_cast<std::int64_t>(msg.link_sequence),
-                   true,
-                   "",
-                   bytes_extra + ",\"delivered\":true,\"payload_bytes\":" +
-                       std::to_string(body.size()) + "}");
-        return;
-    }
+    const DataForwardDecision decision = data_forward_.on_receive_data(
+        msg, addressed ? final_dest : std::string(), body.size(), now_ms);
 
-    // 2. Forwarding: re-encapsulate for the next hop (contract section 6, "one
-    //    frame per hop"). link_sequence is per hop, and send_message assigns it
-    //    from this node's counter for that neighbour, so it is cleared here.
-    if (addressed) {
-        if (msg.ttl == 0) {
+    switch (decision.action) {
+        case DataForwardDecision::Action::Deliver:
+            recap::log(events::MSG_RECV,
+                       peer_id,
+                       "DATA",
+                       pid,
+                       static_cast<std::int64_t>(msg.tx),
+                       sender_ep,
+                       curr_ep,
+                       curr_ep,
+                       static_cast<std::int64_t>(msg.link_sequence),
+                       true,
+                       "",
+                       bytes_extra + ",\"delivered\":true,\"payload_bytes\":" +
+                           std::to_string(decision.payload_bytes) + "}");
+            return;
+
+        case DataForwardDecision::Action::DropTtlExpired:
             recap::log(events::MSG_DROP,
                        peer_id,
                        "DATA",
@@ -1096,20 +1117,13 @@ void NodeRuntime::handle_data_message(const Message& msg, const std::string& pee
                        static_cast<std::int64_t>(msg.link_sequence),
                        false,
                        reasons::TTL_EXPIRED,
-                       bytes_extra + ",\"final_dest\":\"" + final_dest + "\"}");
+                       bytes_extra + ",\"final_dest\":\"" + decision.final_dest + "\"}");
             return;
-        }
 
-        const auto route = aodv_.find_route(final_dest);
-        if (!route) {
-            // No route to the final destination yet. Start discovery so the path
-            // gets rebuilt; the packet itself is not queued in this build, and the
-            // contract defines no MSG_DROP reason for "no route", so it is recorded
-            // as received but not forwarded and the decision is left to Rwda.
-            if (last_rreq_sent_ms_ == 0 || (now_ms - last_rreq_sent_ms_) >= RREP_WAIT_MS) {
-                aodv_.start_route_discovery(final_dest, own_dest_seq_, boot_epoch_, next_rreq_id_++);
-                last_rreq_sent_ms_ = now_ms;
-            }
+        case DataForwardDecision::Action::NoRoute:
+            // Discovery has been requested; the packet itself is not queued in this
+            // build and the contract defines no MSG_DROP reason for "no route", so
+            // it is recorded as received and not forwarded.
             recap::log(events::MSG_RECV,
                        peer_id,
                        "DATA",
@@ -1122,49 +1136,43 @@ void NodeRuntime::handle_data_message(const Message& msg, const std::string& pee
                        true,
                        "",
                        bytes_extra + ",\"delivered\":false,\"forwarded_to\":null,\"final_dest\":\"" +
-                           final_dest + "\"}");
+                           decision.final_dest + "\"}");
             return;
-        }
 
-        recap::log(events::MSG_RECV,
-                   peer_id,
-                   "DATA",
-                   pid,
-                   static_cast<std::int64_t>(msg.tx),
-                   sender_ep,
-                   curr_ep,
-                   curr_ep,
-                   static_cast<std::int64_t>(msg.link_sequence),
-                   true,
-                   "",
-                   bytes_extra + ",\"delivered\":false,\"forwarded_to\":\"" + route->next_hop +
-                       "\",\"final_dest\":\"" + final_dest + "\"}");
+        case DataForwardDecision::Action::Forward:
+            recap::log(events::MSG_RECV,
+                       peer_id,
+                       "DATA",
+                       pid,
+                       static_cast<std::int64_t>(msg.tx),
+                       sender_ep,
+                       curr_ep,
+                       curr_ep,
+                       static_cast<std::int64_t>(msg.link_sequence),
+                       true,
+                       "",
+                       bytes_extra + ",\"delivered\":false,\"forwarded_to\":\"" + decision.next_hop +
+                           "\",\"final_dest\":\"" + decision.final_dest + "\"}");
+            // One frame per hop: send_message stamps this node's epoch and the
+            // per-hop link_sequence.
+            send_message(decision.next_hop, decision.outbound);
+            return;
 
-        Message forwarded;
-        forwarded.type = MessageType::DATA;
-        forwarded.packet_id = msg.packet_id;
-        forwarded.ttl = msg.ttl - 1;
-        forwarded.app_payload = msg.app_payload;
-        forwarded.boot_epoch = boot_epoch_;
-        forwarded.link_sequence = 0;  // assigned per hop by send_message
-        send_message(route->next_hop, std::move(forwarded));
-        return;
+        case DataForwardDecision::Action::Unaddressed:
+            recap::log(events::MSG_RECV,
+                       peer_id,
+                       "DATA",
+                       pid,
+                       static_cast<std::int64_t>(msg.tx),
+                       sender_ep,
+                       curr_ep,
+                       curr_ep,
+                       static_cast<std::int64_t>(msg.link_sequence),
+                       true,
+                       "",
+                       bytes_extra + ",\"delivered\":false,\"forwarded_to\":null}");
+            return;
     }
-
-    // 3. Payload not in the DATA payload format above: record it and stop, which
-    //    is what the node did before forwarding existed.
-    recap::log(events::MSG_RECV,
-               peer_id,
-               "DATA",
-               pid,
-               static_cast<std::int64_t>(msg.tx),
-               sender_ep,
-               curr_ep,
-               curr_ep,
-               static_cast<std::int64_t>(msg.link_sequence),
-               true,
-               "",
-               bytes_extra + ",\"delivered\":false,\"forwarded_to\":null}");
 }
 
 // ---------------------------------------------------------------------------

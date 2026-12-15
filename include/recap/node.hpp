@@ -3,6 +3,7 @@
 
 #include "recap/aodv.hpp"
 #include "recap/message_codec.hpp"
+#include "recap/route_table.hpp"
 #include "recap/types.hpp"
 #include "recap/udp_transport.hpp"
 
@@ -130,6 +131,9 @@ private:
     ProtocolHooks hooks_;
     UdpTransport transport_;
     AodvEngine aodv_;
+    // DATA forwarding decisions (contract section 6, Aya's module). Configured in
+    // init(), because it asks the node for routes and for discovery.
+    DataForwarder data_forward_;
 
     NodeState state_ = NodeState::BOOTSTRAP;
     volatile std::sig_atomic_t stop_requested_ = 0;

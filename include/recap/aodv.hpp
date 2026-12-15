@@ -1,6 +1,8 @@
 #ifndef RECAP_AODV_HPP
 #define RECAP_AODV_HPP
 
+#include "recap/route_table.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -94,26 +96,23 @@ private:
         Clock::time_point last_used;
     };
 
-    struct TimedRoute {
-        Route route;
-        Clock::time_point last_used;
-    };
-
     static std::string duplicate_key(const Rreq& request);
     bool is_ready_neighbor(const std::string& id) const;
     void fanout_rreq(const Rreq& request, const std::string& except_neighbor,
                      std::uint64_t own_epoch);
     void prune_seen_rreq(Clock::time_point now);
     ReverseRoute* find_reverse_route(const std::string& originator, Clock::time_point now);
-    TimedRoute* find_live_route(const std::string& destination, Clock::time_point now);
     bool install_route(Route route, Clock::time_point now);
+    // A next hop is usable while it is this node itself or a READY neighbour.
+    RouteTable::NextHopUsable next_hop_usable() const;
 
     std::string self_id_;
     Now now_;
     std::unordered_map<std::string, bool> neighbors_;
     std::unordered_map<std::string, Clock::time_point> seen_rreq_;
     std::unordered_map<std::string, ReverseRoute> reverse_routes_;
-    std::unordered_map<std::string, TimedRoute> routes_;
+    // Forward routes (contract section 6 route maintenance, Aya's module).
+    RouteTable routes_;
     SendRreq send_rreq_;
     SendRrep send_rrep_;
 };
