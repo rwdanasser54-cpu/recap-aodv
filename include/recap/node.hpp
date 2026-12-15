@@ -57,6 +57,11 @@ struct PeerRuntime {
     // Reconciliation (contract section 9) state for this neighbour.
     std::string pending_nonce;      // challenge this node issued, waiting for EPOCH_PROOF
     std::int64_t challenge_sent_ms = 0;
+    // Replay window (contract section 7 REPLAY_WINDOW = 64, section 8: it is
+    // zeroed when this neighbour's epoch is adopted). Bit i of rx_seq_bitmap means
+    // sequence number (rx_seq_max - i) has already been received in this epoch.
+    std::uint64_t rx_seq_max = 0;
+    std::uint64_t rx_seq_bitmap = 0;
     std::string tx_id;              // transaction this node granted (neighbour side)
     std::string my_tx_id;           // transaction id this node expects back (returning side)
     bool rejoin_confirmed = false;  // REJOIN_CONFIRM received for tx_id
@@ -127,6 +132,12 @@ private:
 
     const PeerRuntime* find_peer_by_id(const std::string& id) const;
     PeerRuntime* find_peer_by_id_mut(const std::string& id);
+
+    // Replay window over the received link_sequence numbers of one neighbour
+    // (contract section 7 REPLAY_WINDOW = 64). Returns true when the sequence is
+    // fresh and records it, false when it is already inside the window or older.
+    bool replay_window_accept(PeerRuntime& peer, std::uint64_t link_sequence);
+    void replay_window_reset(PeerRuntime& peer);
 
     std::string compute_hmac_hex(const std::string& peer_id, const std::string& signed_bytes) const;
     bool verify_hmac_hex(const std::string& peer_id,

@@ -309,6 +309,20 @@ private:
 // To move the destination anywhere else, change these two functions only:
 // nothing else in the node reads or writes the payload layout.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// DECISION OPEN (Rwda) - one line, marked here.
+//
+// Contract section 7 fixes REPLAY_WINDOW = 64 and section 8 says the window is
+// zeroed when a neighbour's epoch is adopted, but the contract names no MSG_DROP
+// reason for a frame whose sequence is a duplicate inside the window: its
+// MSG_DROP reasons are HMAC_FAIL (section 5) and EPOCH_MISMATCH (section 12,
+// scenario 4, pinned in docs/DECISIONS.md), and REPLAY appears only as an
+// EPOCH_NACK reason (section 6). Until Rwda decides, a replayed frame is logged
+// with EPOCH_MISMATCH, the contract's own reason for a replayed frame.
+// Change this one constant to reasons::REPLAY if she prefers the REPLAY string.
+// ---------------------------------------------------------------------------
+const std::string kReplayDropReason = reasons::EPOCH_MISMATCH;
+
 const std::string kAppPayloadDestPrefix = "dest=";
 
 std::string encode_app_payload(const std::string& final_dest, const std::string& body) {
@@ -911,6 +925,29 @@ void NodeRuntime::handle_incoming(const RecvResult& recv, std::int64_t now_ms) {
         return;
     }
 
+    // Stage 7 (contract section 7 REPLAY_WINDOW = 64): a frame whose sequence was
+    // already seen inside the window, or that is older than the window, is a
+    // replay. Checked before the message is acted on, in the same place as the
+    // HMAC and epoch checks.
+    const std::uint64_t window_max_before = peer->rx_seq_max;
+    if (!replay_window_accept(*peer, msg.link_sequence)) {
+        recap::log(events::MSG_DROP,
+                   msg.src,
+                   to_string(msg.type),
+                   msg.packet_id.empty() ? std::string("-") : msg.packet_id,
+                   static_cast<std::int64_t>(msg.tx),
+                   static_cast<std::int64_t>(msg.boot_epoch),
+                   static_cast<std::int64_t>(boot_epoch_),
+                   static_cast<std::int64_t>(boot_epoch_),
+                   static_cast<std::int64_t>(msg.link_sequence),
+                   false,
+                   kReplayDropReason,
+                   "{\"link_sequence\":" + std::to_string(msg.link_sequence) +
+                       ",\"window_max\":" + std::to_string(window_max_before) +
+                       ",\"window\":" + std::to_string(REPLAY_WINDOW) + "}");
+        return;
+    }
+
     peer->last_heard_ms = now_ms;
     handle_decoded_message(msg, peer->config.id, now_ms);
 }
@@ -974,6 +1011,7 @@ void NodeRuntime::handle_decoded_message(const Message& msg,
             if (!peer->has_accepted_epoch && msg.boot_epoch >= BOOT_EPOCH_START) {
                 peer->accepted_epoch = msg.boot_epoch;
                 peer->has_accepted_epoch = true;
+                replay_window_reset(*peer);  // section 8: the window belongs to one epoch
             }
             if (peer->has_accepted_epoch && msg.boot_epoch == peer->accepted_epoch) {
                 // Section 9.6: after a restart, DATA exchange starts only once the
@@ -1279,6 +1317,39 @@ bool NodeRuntime::persist_peer_epochs() {
     return write_file_atomic_text(config_.peer_epoch_file, doc);
 }
 
+void NodeRuntime::replay_window_reset(PeerRuntime& peer) {
+    // Section 8: adopting a new epoch for a neighbour zeroes the replay window in
+    // that direction, because the sequence numbers belong to one epoch.
+    peer.rx_seq_max = 0;
+    peer.rx_seq_bitmap = 0;
+}
+
+bool NodeRuntime::replay_window_accept(PeerRuntime& peer, std::uint64_t link_sequence) {
+    // Frames that carry no sequence number (everything except DATA, section 6) are
+    // not windowed.
+    if (link_sequence == 0) return true;
+
+    if (peer.rx_seq_max == 0) {  // first frame of this epoch
+        peer.rx_seq_max = link_sequence;
+        peer.rx_seq_bitmap = 1;
+        return true;
+    }
+    if (link_sequence > peer.rx_seq_max) {
+        const std::uint64_t advance = link_sequence - peer.rx_seq_max;
+        peer.rx_seq_bitmap =
+            (advance >= REPLAY_WINDOW) ? 0 : (peer.rx_seq_bitmap << advance);
+        peer.rx_seq_bitmap |= 1;  // bit 0 is the newest sequence
+        peer.rx_seq_max = link_sequence;
+        return true;
+    }
+    const std::uint64_t behind = peer.rx_seq_max - link_sequence;
+    if (behind >= REPLAY_WINDOW) return false;  // older than the window: cannot be checked
+    const std::uint64_t bit = std::uint64_t{1} << behind;
+    if ((peer.rx_seq_bitmap & bit) != 0) return false;  // already seen inside the window
+    peer.rx_seq_bitmap |= bit;
+    return true;
+}
+
 void NodeRuntime::mark_peer_ready(PeerRuntime& peer) {
     // Recovery finished for this neighbour: if the generator is in sustained-load
     // mode, start a fresh burst now instead of waiting for the next repeat, so the
@@ -1450,6 +1521,8 @@ void NodeRuntime::handle_epoch_proof(const Message& msg, const std::string& peer
         peer->has_accepted_epoch = previous_epoch != 0;
         return;  // nothing changed, no ACK: the transaction did not happen
     }
+    // Section 8: the new epoch gets a fresh replay window in that direction.
+    replay_window_reset(*peer);
     peer->state = NeighborState::PENDING;
     peer->tx_ready = false;
     peer->rx_ready = false;
