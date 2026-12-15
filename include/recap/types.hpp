@@ -110,6 +110,9 @@ struct TrafficConfig {
     std::uint64_t count = 0;
     std::int64_t interval_ms = 20;
     std::string dest;
+    // Sustained load: after a burst of `count` packets, wait this long and send
+    // another burst. 0 = one burst and stop (contract section 12, scenario 1).
+    std::int64_t repeat_interval_ms = 0;
 };
 
 struct NodeConfig {
@@ -168,7 +171,7 @@ struct Message {
 // Raw split wire datagram before trusting JSON contents.
 struct RawFrame {
     std::string json_prefix;   // Exact JSON prefix before 0x1F
-    std::string signed_bytes;  // Exact bytes covered by HMAC (json_prefix + 0x1F)
+    std::string signed_bytes;  // Exact bytes covered by HMAC (the JSON prefix only)
     std::string hmac_hex;      // 64 lowercase hex characters
 };
 

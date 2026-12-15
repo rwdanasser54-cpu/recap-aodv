@@ -52,6 +52,16 @@ set_target_properties(recap_node PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_crypto.cpp")
+    add_executable(test_crypto tests/test_crypto.cpp)
+    target_compile_features(test_crypto PRIVATE cxx_std_17)
+    target_compile_options(test_crypto PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_crypto PRIVATE recap_core OpenSSL::Crypto)
+    set_target_properties(test_crypto PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aodv.cpp")
     add_executable(test_aodv tests/test_aodv.cpp)
     target_compile_features(test_aodv PRIVATE cxx_std_17)

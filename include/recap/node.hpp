@@ -52,6 +52,14 @@ struct PeerRuntime {
     std::uint64_t next_link_seq = 1;
     std::int64_t last_heard_ms = 0;
     std::int64_t last_hello_sent_ms = 0;
+    // Reconciliation (contract section 9) state for this neighbour.
+    std::string pending_nonce;      // challenge this node issued, waiting for EPOCH_PROOF
+    std::int64_t challenge_sent_ms = 0;
+    std::string tx_id;              // transaction this node granted (neighbour side)
+    std::string my_tx_id;           // transaction id this node expects back (returning side)
+    bool rejoin_confirmed = false;  // REJOIN_CONFIRM received for tx_id
+    std::int64_t last_announce_ms = 0;
+    std::size_t announce_attempts = 0;
 };
 
 // Single-process UDP node runtime, Receive Pipeline, and lifecycle manager.
@@ -74,7 +82,10 @@ public:
     void step(int poll_timeout_ms = 10);
 
     // Signs, checks size <= 1400, sends over UDP, and logs MSG_SEND with extra.bytes.
-    bool send_message(const std::string& peer_id, Message msg);
+    // log_reason/log_ok let a refusal (EPOCH_NACK) be logged as result=FAIL with its
+    // contract reason, in the one place that writes the wire log.
+    bool send_message(const std::string& peer_id, Message msg,
+                      const std::string& log_reason = std::string(), bool log_ok = true);
 
     NodeState state() const { return state_; }
     std::uint64_t boot_epoch() const { return boot_epoch_; }
@@ -89,6 +100,23 @@ private:
     void handle_timers(std::int64_t now_ms);
     void update_node_state();
     void sync_aodv_neighbors();
+    // DATA: deliver here if this node is the final destination, otherwise
+    // re-encapsulate the frame and send it to the next hop of the route.
+    void handle_data_message(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+
+    // Reconciliation, contract section 9 (REJOIN_ANNOUNCE -> CHALLENGE ->
+    // EPOCH_PROOF -> REJOIN_ACK -> REJOIN_CONFIRM -> REJOIN_READY).
+    void handle_rejoin_announce(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+    void handle_challenge(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+    void handle_epoch_proof(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+    void handle_rejoin_ack(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+    void handle_rejoin_confirm(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+    void handle_rejoin_ready(const Message& msg, const std::string& peer_id, std::int64_t now_ms);
+    void send_epoch_nack(const std::string& peer_id, const std::string& reason);
+    void mark_peer_ready(PeerRuntime& peer);
+    bool persist_peer_epochs();
+    std::string proof_hex(const std::string& nonce, std::uint64_t epoch) const;
+    std::string transaction_id_for(const std::string& nonce, std::uint64_t epoch) const;
 
     const PeerRuntime* find_peer_by_id(const std::string& id) const;
     PeerRuntime* find_peer_by_id_mut(const std::string& id);
@@ -112,6 +140,18 @@ private:
     std::uint64_t next_tx_ = 1;
     std::uint64_t next_rreq_id_ = 1;
     std::uint64_t next_packet_num_ = 1;
+    // Wire size of the datagram currently being handled (extra.bytes on MSG_RECV).
+    std::size_t last_recv_bytes_ = 0;
+    // DATA packets the test traffic generator has already sent: it stops at
+    // test_traffic.count (contract section 12, scenario 1: 50 packets).
+    std::uint64_t data_packets_sent_ = 0;
+    // First tick at which this node was ACTIVE/DEGRADED (test generator settle).
+    std::int64_t first_active_ms_ = 0;
+    // Next hop of the generator's current route and when it appeared: the first
+    // DATA waits one interval so a shorter route that answers a millisecond later
+    // wins before anything is sent.
+    std::string traffic_next_hop_;
+    std::int64_t traffic_route_since_ms_ = 0;
 
     std::int64_t last_rreq_sent_ms_ = 0;
     std::int64_t last_data_sent_ms_ = 0;

@@ -131,10 +131,10 @@ const long long EXPECTED_PACKETS = 50;
 const char* const PACKET_RANGE = "1-50";
 
 // Section 5 frame format. One ambiguity: does the HMAC cover the 0x1F separator
-// as well as the JSON prefix? "على كل ما قبله" reads as everything before the
-// MAC, so the separator is included; flip this if the nodes disagree (a wrong
-// guess shows up as reason=HMAC_FAIL on every injected packet).
-const bool MAC_COVERS_SEPARATOR = true;
+// as well as the JSON prefix? Settled 2026-12-15: the prefix only, which is what
+// the section 5 worked example computes (8a01db65... for the example frame).
+// Flipping this shows up as reason=HMAC_FAIL on every injected packet.
+const bool MAC_COVERS_SEPARATOR = false;
 // Where a DATA frame carries the epoch. Section 6 shows boot_epoch on HELLO,
 // REJOIN_ANNOUNCE, EPOCH_PROOF, REJOIN_ACK and REJOIN_CONFIRM, so that is the
 // spelling used here; a node that uses another name answers HMAC_FAIL/REPLAY.

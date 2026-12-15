@@ -33,8 +33,7 @@ bool AodvEngine::receive_rrep(const Rrep& reply,
     // Continue the reply toward the originator using the stored reverse route.
     reverse->last_used = now;
     const auto next_hop = reverse->next_hop;
-    recap::log("MSG_SEND", next_hop, "RREP", "-", 0, 0, 0, 0, 0, true, "",
-               R"({"layer":"aodv","action":"forward"})");
+    // The transport writes the MSG_SEND line, with extra.bytes.
     send_rrep_(next_hop, updated);
     return true;
 }
@@ -67,6 +66,14 @@ AodvEngine::TimedRoute* AodvEngine::find_live_route(const std::string& destinati
     if (now - it->second.last_used >= kRouteLifetime) {
         recap::log("MSG_DROP", it->second.route.next_hop, "RREP", "-", 0, 0, 0, 0, 0,
                    false, "ROUTE_EXPIRED", R"({"layer":"aodv","route":"forward"})");
+        routes_.erase(it);
+        return nullptr;
+    }
+    // A route whose next hop is no longer a READY neighbour is dead (the link
+    // went away, or that neighbour came back with a new epoch). Drop it here so
+    // the next lookup starts a fresh discovery instead of sending into a hole.
+    if (it->second.route.next_hop != self_id_ &&
+        !is_ready_neighbor(it->second.route.next_hop)) {
         routes_.erase(it);
         return nullptr;
     }

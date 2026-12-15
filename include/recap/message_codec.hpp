@@ -26,7 +26,8 @@ public:
 
     // Splits a received datagram on the single 0x1F separator before JSON parsing.
     // Validates total size <= 1400 and HMAC suffix == 64 lowercase hex characters.
-    // Populates out_frame.signed_bytes = json_prefix + 0x1F verbatim (no re-serialization).
+    // Populates out_frame.signed_bytes = json_prefix verbatim (no re-serialization);
+    // the 0x1F separator is not covered by the HMAC (project decision, section 5).
     static bool split_datagram(const std::string& datagram, RawFrame& out_frame, std::string& error);
 
     // Parses and strictly validates the canonical JSON prefix into Message.

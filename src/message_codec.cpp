@@ -471,7 +471,11 @@ bool MessageCodec::split_datagram(const std::string& datagram, RawFrame& out_fra
     }
 
     out_frame.json_prefix = datagram.substr(0, sep);
-    out_frame.signed_bytes = datagram.substr(0, sep + 1);  // Includes 0x1F verbatim
+    // PROJECT DECISION (section 5, 2026-12-15): the HMAC covers the JSON prefix
+    // only, not the 0x1F separator. This is what the section 5 worked example
+    // computes (8a01db65... for the example HELLO frame) and what its prose says.
+    // This one line is where the covered bytes are defined for the receiver.
+    out_frame.signed_bytes = out_frame.json_prefix;
     out_frame.hmac_hex = hmac;
     return true;
 }

@@ -1,0 +1,80 @@
+RECAP-AODV: ready tree
+======================
+
+This is Abdullah's pull request #2 (commit a6771c6) with the fixes needed to build,
+run and pass the five scenarios of contract section 12. It is a branch on top of his
+commit, not a merge into main: main and the other pull requests are untouched.
+
+What is in it
+- The build fix for the config parser in src/node.cpp.
+- DATA actually travels from A to E instead of stopping at the first hop.
+- Reconciliation after a restart: the six messages of section 9, the epoch saved in
+  state/peer_epoch_*.json, EPOCH_NACK for a bad claim, and routes that move to the
+  alternate path when a neighbour disappears.
+- Mennah's crypto module (include/recap/crypto.hpp, src/crypto.cpp), rebuilt and wired
+  into the node, so it is the only HMAC implementation in the project.
+- All five scenarios of section 12 pass, and the project reproduces the section 5
+  worked example exactly.
+
+Build (three commands)
+----------------------
+    sudo apt update && sudo apt install -y build-essential cmake libssl-dev openssl
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build -j
+
+libssl-dev is the one that matters: without it CMake stops with "Could NOT find OpenSSL".
+
+One time, before running anything (the scenarios and the nodes both need the shared key):
+
+    mkdir -p secrets && openssl rand 32 > secrets/hmac.key && chmod 600 secrets/hmac.key
+
+Running the five scenarios
+--------------------------
+    ./build/recap_test all
+
+Each scenario writes results/sN.json (the checks), results/sN.txt (the same in plain
+text), results/sN_<name>.log (all five node logs merged) and results/sN_metrics.json.
+
+A good run ends with:
+
+    الخلاصة: 5 من 5 نجحوا
+
+and each line starts with PASS. "lost 47" in s2, s3 and s4 is correct: those are the
+packets A kept sending while B was dead, and section 12 asks for them to be counted.
+
+Running the nodes by hand
+-------------------------
+    ./scripts/run_all.sh
+
+It starts A, B, C, D and E, and Ctrl+C stops them all. Each node writes logs/<node>.log.
+Node A also sends the 50 test DATA packets from config/node_A.json.
+
+The visualiser (delivered separately, visualiser.py and index.html)
+-------------------------------------------------------------------
+Put visualiser.py and index.html at the top of this folder, then:
+
+    python3 visualiser.py
+
+and open http://127.0.0.1:8765 in a browser. It reads config/node_*.json for the
+topology and tails logs/*.log, so start it before or after ./scripts/run_all.sh.
+It is a plain Python 3 server with no extra packages.
+
+Other test binaries
+-------------------
+    ./build/test_aodv      the AODV engine unit tests
+    ./build/test_crypto    Mennah's crypto tests plus the interop tests with the project
+
+Three choices that were open in the contract, and where each one lives
+---------------------------------------------------------------------
+1. What the HMAC covers: the JSON prefix only, not the 0x1F separator. That is what the
+   section 5 worked example computes. Marked in src/node.cpp (send_message) and in
+   src/message_codec.cpp (split_datagram).
+2. The epoch proof recipe: HMAC-SHA-256 over the nonce as hex text followed by the epoch
+   as decimal text. One place: crypto::make_epoch_proof, called by node.cpp.
+3. The transaction id: derived as HMAC(key, nonce || epoch || ":tx"), first 16 hex
+   characters, because the message table in section 6 gives REJOIN_ACK only two fields.
+   One place: NodeRuntime::transaction_id_for in src/node.cpp.
+
+What is still missing (none of it blocks a scenario): RERR, RERR_ACK, precursors and the
+GBRC broadcast (Ziad's part), the 64-entry replay window, and a MSG_DROP reason for DATA
+with no route.

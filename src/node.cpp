@@ -1,9 +1,9 @@
 #include "recap/node.hpp"
+#include "recap/crypto.hpp"
 #include "recap/logger.hpp"
 
 #include <openssl/crypto.h>
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 #include <algorithm>
 #include <cctype>
@@ -63,17 +63,6 @@ bool write_file_atomic_text(const std::string& path, const std::string& text) {
     return true;
 }
 
-std::string bytes_to_lower_hex(const unsigned char* data, std::size_t len) {
-    static const char* kHex = "0123456789abcdef";
-    std::string out;
-    out.reserve(len * 2);
-    for (std::size_t i = 0; i < len; ++i) {
-        out.push_back(kHex[(data[i] >> 4) & 0x0F]);
-        out.push_back(kHex[data[i] & 0x0F]);
-    }
-    return out;
-}
-
 bool hex_to_bytes(const std::string& hex, std::string& out) {
     if (hex.size() % 2 != 0) return false;
     out.clear();
@@ -101,12 +90,27 @@ struct CfgJson {
     std::int64_t num = 0;
     std::string str;
     std::vector<CfgJson> arr;
-    std::unordered_map<std::string, CfgJson> obj;
+    // Object members are stored as a vector of pairs, not an unordered_map: the
+    // container is a member of the type it holds, and the standard library cannot
+    // instantiate a hash map node with a still-incomplete value type.
+    std::vector<std::pair<std::string, CfgJson>> obj;
 
     const CfgJson* get(const std::string& key) const {
         if (kind != Kind::Object) return nullptr;
-        const auto it = obj.find(key);
-        return it == obj.end() ? nullptr : &it->second;
+        for (const auto& kv : obj) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+
+    void set(const std::string& key, CfgJson value) {
+        for (auto& kv : obj) {
+            if (kv.first == key) {
+                kv.second = std::move(value);
+                return;
+            }
+        }
+        obj.emplace_back(key, std::move(value));
     }
     std::string get_str(const std::string& key, const std::string& def = {}) const {
         const auto* v = get(key);
@@ -203,7 +207,7 @@ private:
                 ++pos_;
                 CfgJson val;
                 if (!parse_value(val, err)) return false;
-                out.obj[std::move(key)] = std::move(val);
+                out.set(key, std::move(val));
                 skip_ws();
                 if (pos_ < src_.size() && src_[pos_] == '}') {
                     ++pos_;
@@ -294,6 +298,64 @@ private:
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// PROVISIONAL DECISION (Rwda, 2026-12-14) - this is the ONE place to flip it.
+//
+// Contract section 6 gives DATA the fields packet_id, ttl, link_sequence and
+// app_payload, and the frame's own "dst" is always the NEXT HOP, so the final
+// destination has no field of its own on the wire. Decision taken for this
+// build: the final destination travels as the first field of app_payload,
+// "dest=<node_id>;" followed by the application bytes.
+// To move the destination anywhere else, change these two functions only:
+// nothing else in the node reads or writes the payload layout.
+// ---------------------------------------------------------------------------
+const std::string kAppPayloadDestPrefix = "dest=";
+
+std::string encode_app_payload(const std::string& final_dest, const std::string& body) {
+    return kAppPayloadDestPrefix + final_dest + ";" + body;
+}
+
+bool decode_app_payload(const std::string& payload, std::string& out_dest, std::string& out_body) {
+    if (payload.compare(0, kAppPayloadDestPrefix.size(), kAppPayloadDestPrefix) != 0) return false;
+    const std::size_t semi = payload.find(';', kAppPayloadDestPrefix.size());
+    if (semi == std::string::npos) return false;
+    out_dest = payload.substr(kAppPayloadDestPrefix.size(), semi - kAppPayloadDestPrefix.size());
+    out_body = payload.substr(semi + 1);
+    return !out_dest.empty();
+}
+
+// ---------------------------------------------------------------------------
+// CONTRACT CHOICE (section 9.3) - this is the ONE place the proof is defined.
+//
+// Section 9.3 says proof = HMAC(key, nonce || boot_epoch) and does not say how
+// the two are concatenated. Decision taken for this build: the challenge nonce
+// is used as its ASCII hex text (as it travels in the CHALLENGE frame) and the
+// epoch as its decimal text, concatenated with nothing in between, signed with
+// the same shared HMAC key as the frames. Both sides call proof_hex(), so
+// changing the recipe here changes it everywhere.
+// ---------------------------------------------------------------------------
+std::string hex_of(const unsigned char* data, std::size_t len) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (std::size_t i = 0; i < len; ++i) {
+        out.push_back(digits[data[i] >> 4]);
+        out.push_back(digits[data[i] & 0x0F]);
+    }
+    return out;
+}
+
+std::string random_hex(std::size_t bytes) {
+    std::vector<unsigned char> buf(bytes, 0);
+    if (RAND_bytes(buf.data(), static_cast<int>(bytes)) != 1) {
+        const std::int64_t seed = unix_now_ms();
+        for (std::size_t i = 0; i < bytes; ++i) {
+            buf[i] = static_cast<unsigned char>((seed >> ((i % 8) * 8)) ^ (i * 151 + 13));
+        }
+    }
+    return hex_of(buf.data(), buf.size());
+}
+
 bool load_node_config(const std::string& path, NodeConfig& out_config, std::string& error) {
     std::string raw;
     if (!read_file_bytes(path, raw)) {
@@ -355,10 +417,12 @@ bool load_node_config(const std::string& path, NodeConfig& out_config, std::stri
         cfg.test_traffic.dest = traffic->get_str("dest");
         const std::int64_t cnt = traffic->get_i64("count", 0);
         const std::int64_t interval = traffic->get_i64("interval_ms", 20);
+        const std::int64_t repeat = traffic->get_i64("repeat_interval_ms", 0);
         if (!cfg.test_traffic.dest.empty() && cnt > 0) {
             cfg.test_traffic.enabled = true;
             cfg.test_traffic.count = static_cast<std::uint64_t>(cnt);
             cfg.test_traffic.interval_ms = interval > 0 ? interval : 20;
+            cfg.test_traffic.repeat_interval_ms = repeat > 0 ? repeat : 0;
         }
     }
 
@@ -373,7 +437,7 @@ bool load_hmac_key(const std::string& path, std::string& out_key, std::string& e
         return false;
     }
     if (raw.size() == HMAC_KEY_BYTES) {
-        out_key = std::move(raw);
+        out_key.swap(raw);  // same result as a move; avoids a GCC 11 -Wstringop-overread false positive
         return true;
     }
     const std::string trimmed = trim_str(raw);
@@ -608,16 +672,15 @@ std::string NodeRuntime::compute_hmac_hex(const std::string& peer_id,
     if (hooks_.compute_hmac) {
         return hooks_.compute_hmac(peer_id, signed_bytes);
     }
-    unsigned char mac[EVP_MAX_MD_SIZE]{};
-    unsigned int mac_len = 0;
-    HMAC(EVP_sha256(),
-         hmac_key_.data(),
-         static_cast<int>(hmac_key_.size()),
-         reinterpret_cast<const unsigned char*>(signed_bytes.data()),
-         signed_bytes.size(),
-         mac,
-         &mac_len);
-    return bytes_to_lower_hex(mac, mac_len);
+    // The crypto module is the single HMAC implementation in the project
+    // (src/crypto.cpp). The covered bytes are the JSON prefix only, decided in
+    // section 5, and they are passed in by the caller.
+    const std::vector<std::uint8_t> key(hmac_key_.begin(), hmac_key_.end());
+    try {
+        return crypto::hmac_sha256_hex(key, signed_bytes);
+    } catch (const std::exception&) {
+        return std::string();  // same as an HMAC that cannot be produced: the frame is not sent
+    }
 }
 
 bool NodeRuntime::verify_hmac_hex(const std::string& peer_id,
@@ -627,12 +690,17 @@ bool NodeRuntime::verify_hmac_hex(const std::string& peer_id,
         return hooks_.verify_hmac(peer_id, signed_bytes, mac_hex);
     }
     if (!MessageCodec::is_valid_hmac_hex(mac_hex)) return false;
-    const std::string expected_hex = compute_hmac_hex(peer_id, signed_bytes);
-    if (expected_hex.size() != mac_hex.size()) return false;
-    return CRYPTO_memcmp(expected_hex.data(), mac_hex.data(), expected_hex.size()) == 0;
+    // Same module, same bytes, constant-time compare inside the module.
+    const std::vector<std::uint8_t> key(hmac_key_.begin(), hmac_key_.end());
+    try {
+        return crypto::verify_hmac_sha256_hex(key, signed_bytes, mac_hex);
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
-bool NodeRuntime::send_message(const std::string& peer_id, Message msg) {
+bool NodeRuntime::send_message(const std::string& peer_id, Message msg,
+                               const std::string& log_reason, bool log_ok) {
     PeerRuntime* peer = find_peer_by_id_mut(peer_id);
     if (!peer) return false;
 
@@ -659,8 +727,11 @@ bool NodeRuntime::send_message(const std::string& peer_id, Message msg) {
         return false;
     }
 
-    std::string signed_bytes = prefix;
-    signed_bytes.push_back(FRAME_SEPARATOR);
+    // PROJECT DECISION (section 5, 2026-12-15): the HMAC covers the JSON prefix
+    // only, not the 0x1F separator. The receiver uses RawFrame::signed_bytes,
+    // which MessageCodec::split_datagram fills with the same prefix, so signing
+    // and verification cannot drift apart. Change it here and there, nowhere else.
+    const std::string signed_bytes = prefix;
     const std::string hmac_hex = compute_hmac_hex(peer_id, signed_bytes);
 
     std::string frame;
@@ -685,13 +756,15 @@ bool NodeRuntime::send_message(const std::string& peer_id, Message msg) {
                expected_peer_epoch,
                static_cast<std::int64_t>(boot_epoch_),
                static_cast<std::int64_t>(msg.link_sequence),
-               true,
-               "",
+               log_ok,
+               log_reason,
                "{\"bytes\":" + std::to_string(frame.size()) + "}");
     return true;
 }
 
 void NodeRuntime::handle_incoming(const RecvResult& recv, std::int64_t now_ms) {
+    last_recv_bytes_ = recv.data.size();
+
     // Stage 1: Split frame at 0x1F before trusting JSON contents.
     RawFrame raw_frame;
     std::string err;
@@ -825,7 +898,6 @@ void NodeRuntime::handle_incoming(const RecvResult& recv, std::int64_t now_ms) {
 void NodeRuntime::handle_decoded_message(const Message& msg,
                                          const std::string& peer_id,
                                          std::int64_t now_ms) {
-    (void)now_ms;
     PeerRuntime* peer = find_peer_by_id_mut(peer_id);
     if (!peer) return;
 
@@ -839,6 +911,43 @@ void NodeRuntime::handle_decoded_message(const Message& msg,
             sync_aodv_neighbors();
             return;
         }
+        switch (msg.type) {
+            case MessageType::REJOIN_ANNOUNCE:
+                handle_rejoin_announce(msg, peer_id, now_ms);
+                return;
+            case MessageType::CHALLENGE:
+                handle_challenge(msg, peer_id, now_ms);
+                return;
+            case MessageType::EPOCH_PROOF:
+                handle_epoch_proof(msg, peer_id, now_ms);
+                return;
+            case MessageType::REJOIN_ACK:
+                handle_rejoin_ack(msg, peer_id, now_ms);
+                return;
+            case MessageType::REJOIN_CONFIRM:
+                handle_rejoin_confirm(msg, peer_id, now_ms);
+                return;
+            case MessageType::REJOIN_READY:
+                handle_rejoin_ready(msg, peer_id, now_ms);
+                return;
+            case MessageType::EPOCH_NACK:
+                recap::log(events::MSG_RECV,
+                           peer_id,
+                           "EPOCH_NACK",
+                           "-",
+                           static_cast<std::int64_t>(msg.tx),
+                           sender_ep,
+                           curr_ep,
+                           curr_ep,
+                           0,
+                           false,
+                           msg.reason.empty() ? reasons::STALE_EPOCH : msg.reason,
+                           "{\"bytes\":" + std::to_string(last_recv_bytes_) +
+                               ",\"current_epoch\":" + std::to_string(msg.current_epoch) + "}");
+                return;
+            default:
+                break;
+        }
         // Built-in minimal HELLO handling for Day-1/Day-2 readiness checks before
         // full Neighbor/Recovery modules are integrated.
         if (msg.type == MessageType::HELLO) {
@@ -847,11 +956,17 @@ void NodeRuntime::handle_decoded_message(const Message& msg,
                 peer->has_accepted_epoch = true;
             }
             if (peer->has_accepted_epoch && msg.boot_epoch == peer->accepted_epoch) {
-                peer->state = NeighborState::READY;
-                peer->tx_ready = true;
-                peer->rx_ready = true;
-                update_node_state();
-                sync_aodv_neighbors();
+                // Section 9.6: after a restart, DATA exchange starts only once the
+                // reconciliation handshake has finished (REJOIN_READY). A node that
+                // came back with a new boot epoch is therefore not made READY by a
+                // HELLO alone; a first boot still is, exactly as before.
+                if (boot_epoch_ == BOOT_EPOCH_START || peer->state == NeighborState::READY) {
+                    peer->state = NeighborState::READY;
+                    peer->tx_ready = true;
+                    peer->rx_ready = true;
+                    update_node_state();
+                    sync_aodv_neighbors();
+                }
             }
             recap::log(events::MSG_RECV,
                        peer_id,
@@ -864,7 +979,7 @@ void NodeRuntime::handle_decoded_message(const Message& msg,
                        0,
                        true,
                        "",
-                       "{}");
+                       "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
             return;
         }
         recap::log(events::MSG_RECV,
@@ -878,7 +993,7 @@ void NodeRuntime::handle_decoded_message(const Message& msg,
                    0,
                    true,
                    "",
-                   "{}");
+                   "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
         return;
     }
 
@@ -920,35 +1035,458 @@ void NodeRuntime::handle_decoded_message(const Message& msg,
                            0,
                            true,
                            "",
-                           "{}");
+                           "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
             }
             break;
         case MessageType::DATA:
-            if (hooks_.on_data_message) {
-                hooks_.on_data_message(msg, peer_id);
-            } else {
-                recap::log(events::MSG_RECV,
-                           peer_id,
-                           "DATA",
-                           pid,
-                           static_cast<std::int64_t>(msg.tx),
-                           sender_ep,
-                           curr_ep,
-                           curr_ep,
-                           static_cast<std::int64_t>(msg.link_sequence),
-                           true,
-                           "",
-                           "{}");
-            }
+            handle_data_message(msg, peer_id, now_ms);
             break;
         default:
             break;
     }
 }
 
+void NodeRuntime::handle_data_message(const Message& msg, const std::string& peer_id,
+                                      std::int64_t now_ms) {
+    if (hooks_.on_data_message) {
+        hooks_.on_data_message(msg, peer_id);
+        return;
+    }
+
+    const std::string pid = msg.packet_id.empty() ? std::string("-") : msg.packet_id;
+    const std::int64_t sender_ep = static_cast<std::int64_t>(msg.boot_epoch);
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+    const std::string bytes_extra = "{\"bytes\":" + std::to_string(last_recv_bytes_);
+
+    std::string final_dest;
+    std::string body;
+    const bool addressed = decode_app_payload(msg.app_payload, final_dest, body);
+
+    // 1. Delivery: this node is the final destination named in the payload.
+    if (addressed && final_dest == config_.node_id) {
+        recap::log(events::MSG_RECV,
+                   peer_id,
+                   "DATA",
+                   pid,
+                   static_cast<std::int64_t>(msg.tx),
+                   sender_ep,
+                   curr_ep,
+                   curr_ep,
+                   static_cast<std::int64_t>(msg.link_sequence),
+                   true,
+                   "",
+                   bytes_extra + ",\"delivered\":true,\"payload_bytes\":" +
+                       std::to_string(body.size()) + "}");
+        return;
+    }
+
+    // 2. Forwarding: re-encapsulate for the next hop (contract section 6, "one
+    //    frame per hop"). link_sequence is per hop, and send_message assigns it
+    //    from this node's counter for that neighbour, so it is cleared here.
+    if (addressed) {
+        if (msg.ttl == 0) {
+            recap::log(events::MSG_DROP,
+                       peer_id,
+                       "DATA",
+                       pid,
+                       static_cast<std::int64_t>(msg.tx),
+                       sender_ep,
+                       curr_ep,
+                       curr_ep,
+                       static_cast<std::int64_t>(msg.link_sequence),
+                       false,
+                       reasons::TTL_EXPIRED,
+                       bytes_extra + ",\"final_dest\":\"" + final_dest + "\"}");
+            return;
+        }
+
+        const auto route = aodv_.find_route(final_dest);
+        if (!route) {
+            // No route to the final destination yet. Start discovery so the path
+            // gets rebuilt; the packet itself is not queued in this build, and the
+            // contract defines no MSG_DROP reason for "no route", so it is recorded
+            // as received but not forwarded and the decision is left to Rwda.
+            if (last_rreq_sent_ms_ == 0 || (now_ms - last_rreq_sent_ms_) >= RREP_WAIT_MS) {
+                aodv_.start_route_discovery(final_dest, own_dest_seq_, boot_epoch_, next_rreq_id_++);
+                last_rreq_sent_ms_ = now_ms;
+            }
+            recap::log(events::MSG_RECV,
+                       peer_id,
+                       "DATA",
+                       pid,
+                       static_cast<std::int64_t>(msg.tx),
+                       sender_ep,
+                       curr_ep,
+                       curr_ep,
+                       static_cast<std::int64_t>(msg.link_sequence),
+                       true,
+                       "",
+                       bytes_extra + ",\"delivered\":false,\"forwarded_to\":null,\"final_dest\":\"" +
+                           final_dest + "\"}");
+            return;
+        }
+
+        recap::log(events::MSG_RECV,
+                   peer_id,
+                   "DATA",
+                   pid,
+                   static_cast<std::int64_t>(msg.tx),
+                   sender_ep,
+                   curr_ep,
+                   curr_ep,
+                   static_cast<std::int64_t>(msg.link_sequence),
+                   true,
+                   "",
+                   bytes_extra + ",\"delivered\":false,\"forwarded_to\":\"" + route->next_hop +
+                       "\",\"final_dest\":\"" + final_dest + "\"}");
+
+        Message forwarded;
+        forwarded.type = MessageType::DATA;
+        forwarded.packet_id = msg.packet_id;
+        forwarded.ttl = msg.ttl - 1;
+        forwarded.app_payload = msg.app_payload;
+        forwarded.boot_epoch = boot_epoch_;
+        forwarded.link_sequence = 0;  // assigned per hop by send_message
+        send_message(route->next_hop, std::move(forwarded));
+        return;
+    }
+
+    // 3. Payload not in the DATA payload format above: record it and stop, which
+    //    is what the node did before forwarding existed.
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "DATA",
+               pid,
+               static_cast<std::int64_t>(msg.tx),
+               sender_ep,
+               curr_ep,
+               curr_ep,
+               static_cast<std::int64_t>(msg.link_sequence),
+               true,
+               "",
+               bytes_extra + ",\"delivered\":false,\"forwarded_to\":null}");
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation (contract section 9) and epoch adoption (section 10).
+// The wire messages, their fields and their order are the ones in the contract;
+// no new message type is added. The only contract-level choice is the proof
+// recipe, defined in one place at proof_hex().
+// ---------------------------------------------------------------------------
+
+std::string NodeRuntime::proof_hex(const std::string& nonce, std::uint64_t epoch) const {
+    // Same recipe as the module's make_epoch_proof: HMAC(key, nonce || decimal
+    // epoch). The module is the single implementation.
+    const std::vector<std::uint8_t> key(hmac_key_.begin(), hmac_key_.end());
+    try {
+        return crypto::make_epoch_proof(key, nonce, epoch);
+    } catch (const std::exception&) {
+        return std::string();
+    }
+}
+
+// CONTRACT CHOICE (section 9.5/9.6) - the second and last choice, one place.
+//
+// Section 9.5 says the neighbour answers REJOIN_ACK "with transaction_id", but the
+// binding message catalog in section 6 gives REJOIN_ACK exactly two fields,
+// boot_epoch and accepted_epoch, so adding a field would change the catalog. Both
+// sides therefore derive the transaction id from the challenge instead:
+// transaction_id = HMAC(key, nonce || boot_epoch || ":tx"), 16 hex characters.
+// The neighbour records it when it adopts the epoch, the returning node derives
+// the same value from the nonce it was challenged with, and REJOIN_CONFIRM
+// carries it back (section 9.6/9.7 unchanged). Change the recipe here only.
+std::string NodeRuntime::transaction_id_for(const std::string& nonce, std::uint64_t epoch) const {
+    const std::vector<std::uint8_t> key(hmac_key_.begin(), hmac_key_.end());
+    try {
+        return crypto::hmac_sha256_hex(key, nonce + std::to_string(epoch) + ":tx").substr(0, 16);
+    } catch (const std::exception&) {
+        return std::string();
+    }
+}
+
+bool NodeRuntime::persist_peer_epochs() {
+    if (config_.peer_epoch_file.empty()) return true;
+    std::string doc = "{";
+    bool first = true;
+    for (const auto& pid : peer_order_) {
+        const PeerRuntime& p = peers_.at(pid);
+        if (!p.has_accepted_epoch) continue;
+        if (!first) doc += ",";
+        first = false;
+        doc += "\"" + pid + "\": {\"epoch\": " + std::to_string(p.accepted_epoch) +
+               ", \"tx_id\": \"" + p.tx_id + "\"}";
+    }
+    doc += "}\n";
+    return write_file_atomic_text(config_.peer_epoch_file, doc);
+}
+
+void NodeRuntime::mark_peer_ready(PeerRuntime& peer) {
+    // Recovery finished for this neighbour: if the generator is in sustained-load
+    // mode, start a fresh burst now instead of waiting for the next repeat, so the
+    // recovery time measured in section 12 scenario 2 is the protocol's, not the
+    // generator's pause.
+    if (config_.test_traffic.repeat_interval_ms > 0) {
+        data_packets_sent_ = 0;
+        last_data_sent_ms_ = 0;
+    }
+    peer.state = NeighborState::READY;
+    peer.tx_ready = true;
+    peer.rx_ready = true;
+    peer.announce_attempts = RECONCILE_ATTEMPTS;
+    update_node_state();
+    sync_aodv_neighbors();
+}
+
+void NodeRuntime::send_epoch_nack(const std::string& peer_id, const std::string& reason) {
+    PeerRuntime* peer = find_peer_by_id_mut(peer_id);
+    if (!peer) return;
+    Message nack;
+    nack.type = MessageType::EPOCH_NACK;
+    nack.reason = reason;
+    nack.current_epoch = peer->has_accepted_epoch ? peer->accepted_epoch : boot_epoch_;
+    nack.boot_epoch = boot_epoch_;
+    // A refusal is logged as result=FAIL with its contract reason (section 6).
+    send_message(peer_id, std::move(nack), reason, false);
+}
+
+void NodeRuntime::handle_rejoin_announce(const Message& msg, const std::string& peer_id,
+                                         std::int64_t now_ms) {
+    PeerRuntime* peer = find_peer_by_id_mut(peer_id);
+    if (!peer) return;
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "REJOIN_ANNOUNCE",
+               "-",
+               static_cast<std::int64_t>(msg.tx),
+               static_cast<std::int64_t>(msg.boot_epoch),
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
+
+    // Section 9.2: a neighbour that is behind the announced epoch answers with a
+    // fresh challenge. A claim older than the epoch already committed is refused.
+    if (peer->has_accepted_epoch && msg.boot_epoch < peer->accepted_epoch) {
+        send_epoch_nack(peer_id, reasons::STALE_EPOCH);
+        return;
+    }
+    if (peer->has_accepted_epoch && msg.boot_epoch == peer->accepted_epoch &&
+        peer->state == NeighborState::READY) {
+        // Already reconciled at this epoch: re-confirm the saved result and do
+        // not run the transaction again (section 9.7).
+        Message ready;
+        ready.type = MessageType::REJOIN_READY;
+        ready.boot_epoch = boot_epoch_;
+        send_message(peer_id, std::move(ready));
+        return;
+    }
+    peer->pending_nonce = random_hex(16);
+    peer->challenge_sent_ms = now_ms;
+    Message challenge;
+    challenge.type = MessageType::CHALLENGE;
+    challenge.challenge_nonce = peer->pending_nonce;
+    send_message(peer_id, std::move(challenge));
+}
+
+void NodeRuntime::handle_challenge(const Message& msg, const std::string& peer_id,
+                                   std::int64_t /*now_ms*/) {
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "CHALLENGE",
+               "-",
+               static_cast<std::int64_t>(msg.tx),
+               static_cast<std::int64_t>(msg.boot_epoch),
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
+    // Section 9.3: the returning node proves its own boot epoch over that nonce.
+    if (PeerRuntime* peer = find_peer_by_id_mut(peer_id)) {
+        peer->my_tx_id = transaction_id_for(msg.challenge_nonce, boot_epoch_);
+    }
+    Message proof;
+    proof.type = MessageType::EPOCH_PROOF;
+    proof.boot_epoch = boot_epoch_;
+    proof.challenge_nonce = msg.challenge_nonce;
+    proof.proof = proof_hex(msg.challenge_nonce, boot_epoch_);
+    send_message(peer_id, std::move(proof));
+}
+
+void NodeRuntime::handle_epoch_proof(const Message& msg, const std::string& peer_id,
+                                     std::int64_t /*now_ms*/) {
+    PeerRuntime* peer = find_peer_by_id_mut(peer_id);
+    if (!peer) return;
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "EPOCH_PROOF",
+               "-",
+               static_cast<std::int64_t>(msg.tx),
+               static_cast<std::int64_t>(msg.boot_epoch),
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
+
+    // Section 9.4: same nonce, valid signature, epoch greater than committed.
+    std::string reason;
+    if (peer->pending_nonce.empty() || msg.challenge_nonce != peer->pending_nonce) {
+        reason = reasons::REPLAY;  // no challenge of ours is outstanding for this nonce
+    } else {
+        const std::string expected = proof_hex(msg.challenge_nonce, msg.boot_epoch);
+        if (expected.size() != msg.proof.size() ||
+            CRYPTO_memcmp(expected.data(), msg.proof.data(), expected.size()) != 0) {
+            reason = reasons::STALE_EPOCH;
+        } else if (peer->has_accepted_epoch && msg.boot_epoch < peer->accepted_epoch) {
+            reason = reasons::STALE_EPOCH;
+        }
+    }
+    if (!reason.empty()) {
+        send_epoch_nack(peer_id, reason);
+        return;
+    }
+
+    // GBRC order (section 10): verify -> persist -> invalidate -> send. Any
+    // failure leaves everything as it was.
+    const std::uint64_t previous_epoch = peer->has_accepted_epoch ? peer->accepted_epoch : 0;
+    peer->accepted_epoch = msg.boot_epoch;
+    peer->has_accepted_epoch = true;
+    peer->tx_id = transaction_id_for(msg.challenge_nonce, msg.boot_epoch);
+    peer->rejoin_confirmed = false;
+    peer->pending_nonce.clear();
+    if (!persist_peer_epochs()) {
+        peer->accepted_epoch = previous_epoch;
+        peer->has_accepted_epoch = previous_epoch != 0;
+        return;  // nothing changed, no ACK: the transaction did not happen
+    }
+    // Invalidate: routes through this neighbour die with its old epoch. The next
+    // lookup drops them (a route whose next hop is not a READY neighbour is not
+    // usable), so re-discovery happens on demand. RERR to precursors is the
+    // rerr module's part and is not sent here.
+    peer->state = NeighborState::PENDING;
+    peer->tx_ready = false;
+    peer->rx_ready = false;
+    update_node_state();
+    sync_aodv_neighbors();
+
+    Message ack;
+    ack.type = MessageType::REJOIN_ACK;
+    ack.boot_epoch = boot_epoch_;
+    ack.accepted_epoch = peer->accepted_epoch;
+    ack.transaction_id = peer->tx_id;
+    send_message(peer_id, std::move(ack));
+}
+
+void NodeRuntime::handle_rejoin_ack(const Message& msg, const std::string& peer_id,
+                                    std::int64_t /*now_ms*/) {
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "REJOIN_ACK",
+               "-",
+               static_cast<std::int64_t>(msg.tx),
+               static_cast<std::int64_t>(msg.boot_epoch),
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
+    // Section 9.6: keep the transaction id and confirm it. The id is derived from
+    // the challenge (see transaction_id_for), so REJOIN_ACK needs no extra field.
+    PeerRuntime* peer = find_peer_by_id_mut(peer_id);
+    if (!peer) return;
+    Message confirm;
+    confirm.type = MessageType::REJOIN_CONFIRM;
+    confirm.boot_epoch = boot_epoch_;
+    confirm.transaction_id = peer->my_tx_id;
+    send_message(peer_id, std::move(confirm));
+}
+
+void NodeRuntime::handle_rejoin_confirm(const Message& msg, const std::string& peer_id,
+                                        std::int64_t /*now_ms*/) {
+    PeerRuntime* peer = find_peer_by_id_mut(peer_id);
+    if (!peer) return;
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "REJOIN_CONFIRM",
+               "-",
+               static_cast<std::int64_t>(msg.tx),
+               static_cast<std::int64_t>(msg.boot_epoch),
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
+
+    Message ready;
+    ready.type = MessageType::REJOIN_READY;
+    ready.boot_epoch = boot_epoch_;
+    if (!peer->tx_id.empty() && msg.transaction_id == peer->tx_id) {
+        peer->rejoin_confirmed = true;
+        mark_peer_ready(*peer);
+        send_message(peer_id, std::move(ready));
+    } else if (peer->rejoin_confirmed) {
+        // A repeated CONFIRM with the saved transaction: re-send the saved
+        // result, do not execute anything again (section 9.7).
+        send_message(peer_id, std::move(ready));
+    } else {
+        send_epoch_nack(peer_id, reasons::REPLAY);
+    }
+}
+
+void NodeRuntime::handle_rejoin_ready(const Message& msg, const std::string& peer_id,
+                                      std::int64_t /*now_ms*/) {
+    PeerRuntime* peer = find_peer_by_id_mut(peer_id);
+    if (!peer) return;
+    const std::int64_t curr_ep = static_cast<std::int64_t>(boot_epoch_);
+    recap::log(events::MSG_RECV,
+               peer_id,
+               "REJOIN_READY",
+               "-",
+               static_cast<std::int64_t>(msg.tx),
+               static_cast<std::int64_t>(msg.boot_epoch),
+               curr_ep,
+               curr_ep,
+               0,
+               true,
+               "",
+               "{\"bytes\":" + std::to_string(last_recv_bytes_) + "}");
+    mark_peer_ready(*peer);
+}
+
 void NodeRuntime::handle_timers(std::int64_t now_ms) {
     for (const auto& pid : peer_order_) {
         PeerRuntime& peer = peers_.at(pid);
+
+        // Section 9.1: a node that came back with a new boot epoch announces itself
+        // until the neighbour has adopted it (at most RECONCILE_ATTEMPTS times,
+        // RECONCILE_STEP_MS apart). On a first boot nothing is announced: HELLO
+        // enrols the link, exactly as before.
+        // Only a node that itself restarted announces: its own boot_epoch moved.
+        const bool came_back = boot_epoch_ > BOOT_EPOCH_START;
+        if (came_back && peer.state != NeighborState::READY &&
+            peer.announce_attempts < RECONCILE_ATTEMPTS &&
+            (peer.last_announce_ms == 0 || (now_ms - peer.last_announce_ms) >= RECONCILE_STEP_MS)) {
+            Message announce;
+            announce.type = MessageType::REJOIN_ANNOUNCE;
+            announce.boot_epoch = boot_epoch_;
+            announce.ts = now_ms;
+            if (send_message(pid, std::move(announce))) {
+                ++peer.announce_attempts;
+                peer.last_announce_ms = now_ms;
+            }
+        }
 
         if (peer.last_hello_sent_ms == 0 || (now_ms - peer.last_hello_sent_ms) >= HELLO_INTERVAL_MS) {
             Message hello;
@@ -975,26 +1513,55 @@ void NodeRuntime::handle_timers(std::int64_t now_ms) {
     }
 
     // Optional traffic generator when configured (e.g., config/node_A.json).
-    if (config_.test_traffic.enabled &&
-        (state_ == NodeState::ACTIVE || state_ == NodeState::DEGRADED)) {
+    // Sends exactly test_traffic.count DATA packets, then stops (section 12).
+    // Sustained-load mode: after a burst of `count` packets, wait
+    // repeat_interval_ms and start another burst, so the restart scenarios have
+    // traffic to measure. 0 keeps the single burst of section 12 scenario 1.
+    if (config_.test_traffic.enabled && config_.test_traffic.repeat_interval_ms > 0 &&
+        data_packets_sent_ >= config_.test_traffic.count && last_data_sent_ms_ > 0 &&
+        (now_ms - last_data_sent_ms_) >= config_.test_traffic.repeat_interval_ms) {
+        data_packets_sent_ = 0;
+    }
+    const bool traffic_state_ok = (state_ == NodeState::ACTIVE || state_ == NodeState::DEGRADED);
+    if (config_.test_traffic.enabled && traffic_state_ok && first_active_ms_ == 0) {
+        first_active_ms_ = now_ms;
+    }
+    // Generator settling rule: this node is ACTIVE as soon as it has heard its own
+    // neighbours, which can be before those neighbours have heard each other. One
+    // HELLO interval of grace means the first route discovery is not thrown away
+    // and the shortest path is the one that answers (HELLO is the only way a
+    // neighbour learns its other links). This is the test generator, not protocol.
+    const bool settled = first_active_ms_ != 0 && (now_ms - first_active_ms_) >= HELLO_INTERVAL_MS;
+    if (config_.test_traffic.enabled && settled && data_packets_sent_ < config_.test_traffic.count &&
+        traffic_state_ok) {
         const auto route = aodv_.find_route(config_.test_traffic.dest);
         if (!route) {
+            traffic_next_hop_.clear();
+            traffic_route_since_ms_ = 0;
             if (last_rreq_sent_ms_ == 0 || (now_ms - last_rreq_sent_ms_) >= RREP_WAIT_MS) {
                 aodv_.start_route_discovery(
                     config_.test_traffic.dest, own_dest_seq_, boot_epoch_, next_rreq_id_++);
                 last_rreq_sent_ms_ = now_ms;
             }
-        } else if (last_data_sent_ms_ == 0 ||
-                   (now_ms - last_data_sent_ms_) >= config_.test_traffic.interval_ms) {
+        } else if (route->next_hop != traffic_next_hop_) {
+            // A new or changed route: give a better RREP the chance to land first.
+            traffic_next_hop_ = route->next_hop;
+            traffic_route_since_ms_ = now_ms;
+        } else if ((now_ms - traffic_route_since_ms_) >= config_.test_traffic.interval_ms &&
+                   (last_data_sent_ms_ == 0 ||
+                    (now_ms - last_data_sent_ms_) >= config_.test_traffic.interval_ms)) {
             Message data;
             data.type = MessageType::DATA;
-            data.dst = route->next_hop;
             data.packet_id = config_.node_id + "-" + std::to_string(boot_epoch_) + "-" +
                              std::to_string(next_packet_num_++);
             data.ttl = RREQ_TTL;
-            data.app_payload = "ping";
+            // The final destination goes inside the payload (see the PROVISIONAL
+            // DECISION block above); the frame's dst is only the next hop.
+            data.app_payload = encode_app_payload(config_.test_traffic.dest, "ping");
             data.boot_epoch = boot_epoch_;
-            send_message(route->next_hop, std::move(data));
+            if (send_message(route->next_hop, std::move(data))) {
+                ++data_packets_sent_;
+            }
             last_data_sent_ms_ = now_ms;
         }
     }
