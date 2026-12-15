@@ -2719,6 +2719,26 @@ public:
         check(true, "المسار البديل A-C-D-E اشتغل بعد موت B",
               "A→C، C→D، D→E، و " + std::to_string(arrived) + " حزمة وصلت E");
 
+        // The RREPs that rebuild the route are written by C and D around the same
+        // moment as the first DATA on the alternate path, so wait for them instead
+        // of reading whatever the log holds at this instant. If they really never
+        // come, the wait times out and the check below still reports it with its
+        // original message.
+        try {
+            wait_until(
+                [kill_ts](const std::vector<Row>& rows_) {
+                    for (const Row& row : rows_) {
+                        if (msg_of(row) != "RREP") continue;
+                        if (ts_of(row) < kill_ts) continue;
+                        return true;
+                    }
+                    return false;
+                },
+                RECOVERY_TIMEOUT_S, std::string("RREP يعيد بناء المسار بعد موت B"));
+        } catch (const WaitTimeout& error) {
+            note(std::string("استنيت RREP بعد موت B ومالقيتوش: ") + error.what());
+        }
+
         std::vector<Row> snapshot = rows();
         std::set<std::string> rrep_nodes;
         for (const Row& row : snapshot) {
@@ -2757,17 +2777,21 @@ public:
         // that gap leaves no A send at the instant we look, even though the route
         // never went away. Wait for the first A DATA send at or after the rejoin,
         // then read the same rows this check has always read.
-        wait_until(
-            [rejoin_ts](const std::vector<Row>& rows_) {
-                for (const Row& row : rows_) {
-                    if (ts_of(row) < rejoin_ts) continue;
-                    if (!is_data_send(row)) continue;
-                    if (node_of(row) != "A") continue;
-                    return true;
-                }
-                return false;
-            },
-            RECOVERY_TIMEOUT_S, std::string("A يبعت DATA بعد رجوع B"));
+        try {
+            wait_until(
+                [rejoin_ts](const std::vector<Row>& rows_) {
+                    for (const Row& row : rows_) {
+                        if (ts_of(row) < rejoin_ts) continue;
+                        if (!is_data_send(row)) continue;
+                        if (node_of(row) != "A") continue;
+                        return true;
+                    }
+                    return false;
+                },
+                RECOVERY_TIMEOUT_S, std::string("A يبعت DATA بعد رجوع B"));
+        } catch (const WaitTimeout& error) {
+            note(std::string("استنيت DATA من A بعد رجوع B ومالقيتها: ") + error.what());
+        }
 
         snapshot = rows();
         std::set<std::string> hops;
